@@ -132,13 +132,13 @@ Klient: `delivered+demo<N>@resend.dev` (nowy adres na każdą próbę — 1000 p
 | Ponownie `/reserve` tym samym e-mailem | „Masz 790 pkt (7,90 zł)”; w Voucherify (Loyalty Hub → Members) karta z 790 | ✅ w Voucherify saldo 790 (dodane 1790, odjęte 1000) |
 | Zakup bez punktów (nowy e-mail) | bilet „kartą 89,00 zł · +890 pkt”, saldo 1890 | ✅ bilet `XV74-JQPC`, saldo 1890 (mail „failed”: wtedy brakowało `RESEND_API_KEY` na Vercelu) |
 | Spóźniona płatność z punktami (otwórz Stripe, czekaj > 2 min, zapłać) | bez biletu, zwrot w Stripe, punkty wracają (saldo znów 1000) | ✅ 1 grudnia: płatność 79,00 zł 1:49 min po wygaśnięciu → strona „Rezerwacja wygasła”, zwrot 79,00 zł w Stripe (`reason: late`), `refund-<id>` +1000 w Voucherify (saldo 1000), rezerwacja `expired` bez kodu; powtórzone zdarzenie (`async_payment_succeeded`) nie zrobiło drugiego zwrotu |
-| `bounced+demo@resend.dev` | bilet jest; w Resend status Bounced | do zrobienia |
+| `bounced+demo@resend.dev` | bilet jest; w Resend status Bounced | ✅ 1 grudnia: bilet `2MYU-JZH8` (1000 pkt, kartą 79,00 zł, +790), Resend przyjął wysyłkę raz (`ticketEmail: sent`); odrzucenie widać tylko w panelu Resend (status Bounced) |
 | `stripe trigger checkout.session.completed` (Stripe CLI, konto sandbox) | webhook 200 w Stripe → Webhooks, nic się nie zmienia (II.B2) | do zrobienia |
 
 Test ręczny 26 listopada 2026. Wyszły przy nim dwa błędy konfiguracji, oba poprawione:
 - **Endpoint webhooka w Stripe wskazywał stronę główną** (`https://projekt-pas.vercel.app/`), a nie `/api/webhooks/stripe`. Stripe dostawał 200 od strony głównej i pokazywał 0% błędów, ale żadne zdarzenie nie trafiało do naszego kodu; bilety powstawały tylko przez dopytanie Stripe ze strony sukcesu. Po poprawce: ponowne wysłanie zdarzenia z panelu (II.B1) → 200, ten sam bilet, a nowa płatność → webhook 200.
 - **Na Vercelu brakowało `RESEND_API_KEY`** → mail „failed”, bilet działał (D19).
-- Zostaje: `bounced+demo@`, `stripe trigger` (II.B2).
+- Zostaje: `stripe trigger` (II.B2).
 
 ## 7. Kontrakt CEO — curl-e do skopiowania
 
