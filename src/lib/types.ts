@@ -208,6 +208,7 @@ export type ReservationResponse = {
   pointsUsed: number; // [E3] 0 bez punktów
   cardAmount: number; // [E3] amount − pointsUsed
   pointsEarned: number | null; // [E3] null przed opłaceniem
+  fromWaitlist: boolean; // [E4] oferta z listy oczekujących (D25)
   event: TrainEvent;
 };
 
