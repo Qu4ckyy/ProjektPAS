@@ -1,91 +1,101 @@
-# DEMO.md — Etap III u CEO (6 minut)
+# DEMO.md — Etap IV u CEO (6 minut)
 
-Firma **Konduktor**, wariant: pociąg. Etap III: program lojalnościowy. Klient zbiera punkty w Voucherify (1000 na start, 10 pkt za każdy pełny złoty zapłacony kartą), płaci nimi do połowy ceny (1 pkt = 1 grosz), a po zakupie dostaje mail z biletem przez Resend. Prowadzi lider (Mateusz).
+Firma **Konduktor**, wariant: pociąg. Etap IV: **lista oczekujących**. Na wyprzedanym kursie klient zapisuje się e-mailem i widzi swoje miejsce w kolejce. Gdy miejsce się zwolni, pierwsza osoba dostaje je jako zwykłą rezerwację (2 minuty na testach) i mail z linkiem do zapłaty, z punktami albo bez. Gdy nie zapłaci albo mail do niej nie dojdzie, miejsce dostaje następna osoba. Wypisać się można w każdej chwili. Prowadzi lider (Mateusz).
 
-Scenariusz Etapu II (płatność kartą, odmowa, 3D Secure, spóźniona płatność): `git show 6865e21:DEMO.md`. Wszystko z niego działa dalej.
+Scenariusze wcześniejszych etapów działają dalej: Etap III (punkty, mail z biletem) — `git show f65ce2f:DEMO.md`, Etap II (płatność, odmowa, 3D Secure) — `git show 6865e21:DEMO.md`.
 
-## Przed demem (10 minut wcześniej)
+## Przed demem (15 minut wcześniej)
 
-- [ ] Vercel: zmienne z DEPLOY.md §3 (w tym Voucherify, Resend, `CRON_SECRET`), `RESERVATION_TTL_SECONDS=120`, zrobiony redeploy.
-- [ ] Zaległe zwroty punktów: `curl -H "Authorization: Bearer $CRON_SECRET" https://<adres>.vercel.app/api/cron/settle`, potem `MONGODB_DB=pociag npm run reset -- --yes --prod` (nikt nie płaci w tym momencie).
-- [ ] **Nie puszczaj ataku z punktami w godzinie przed demem** — sandbox Voucherify ma 100 wywołań na godzinę na cały projekt, a CEO też będzie z niego korzystał.
-- [ ] Otwarte karty: rozkład jazdy (`/`), Stripe Dashboard → Payments, Voucherify → Loyalty Hub → Members, Resend → Emails, terminal z `attack.mjs`.
-- [ ] Przygotowane e-maile klientów (każdy nowy ma 1000 pkt): `delivered+demo1@resend.dev`, `delivered+demo2@resend.dev`, `bounced+demo@resend.dev`.
-- [ ] Przygotowany wcześniej przypadek „spóźniona płatność z punktami” (punkt 3), żeby nie czekać 2 minut na żywo.
+- [ ] Vercel: zmienne z DEPLOY.md §3 i §3a (w tym `RESEND_WEBHOOK_SECRET`), `RESERVATION_TTL_SECONDS=120`, zrobiony redeploy.
+- [ ] **Zegar działa:** cron-job.org → zadanie `/api/cron/waitlist` → History: ostatnie odpowiedzi 200, co minutę. Bez tego oferta przyjdzie dopiero przy odświeżeniu strony.
+- [ ] Webhook Resend: Resend → Webhooks → endpoint `…/api/webhooks/resend` aktywny, zdarzenia `email.bounced` i `email.failed`.
+- [ ] Dane: `MONGODB_DB=pociag npm run seed`, potem `curl -H "Authorization: Bearer $CRON_SECRET" https://projekt-pas.vercel.app/api/cron/settle` i `MONGODB_DB=pociag npm run reset -- --yes --prod` (nikt nie płaci, brak ofert w trakcie — skrypt ostrzega).
+- [ ] `curl -s https://projekt-pas.vercel.app/api/events/waitlist-test` → `takenSeats: []`, `soldOut: false`.
+- [ ] **Budżet Resend: 100 maili dziennie** na zespół i CEO. Demo zużywa ~5, atak `--slow` 4. Nie puszczaj ataku `--slow` w godzinie przed demem; szybki atak nie wysyła żadnej oferty.
+- [ ] Voucherify: nie puszczaj ataku z punktami w godzinie przed demem (100 wywołań na godzinę na projekt).
+- [ ] Otwarte karty: `/events/waitlist-test` (dwie karty przeglądarki: „klient A” i „klient B”), Resend → Emails, Resend → Webhooks, cron-job.org → History, terminal z `attack.mjs`.
+- [ ] E-maile (każdy nowy ma 1000 pkt): `delivered+zajety1@resend.dev`, `delivered+zajety2@resend.dev`, `delivered+kolejka1@resend.dev`, `bounced+kolejka@resend.dev`, `delivered+kolejka2@resend.dev`.
 
 ## Scenariusz
 
-**1. Klient płaci punktami i dostaje bilet mailem (≈ 2,5 min)**
-1. Rozkład → kurs IC 1500 → miejsce → formularz. Wpisz `delivered+demo1@resend.dev`: pod polem „Masz 1000 pkt (10,00 zł)…”.
-2. „Rezerwuję miejsce” → licznik i pole **„Użyj punktów”** z podpowiedzią „Najwięcej: 1000 pkt”. „Użyj wszystkich” → przycisk od razu zmienia się na **„Zapłać 79,00 zł”**.
-3. Pokaż walidację: wpisz 5000 → „Najwięcej możesz użyć 1000 pkt.” i zablokowany przycisk. Wróć do 1000.
-4. „Zapłać” → strona Stripe na **79,00 zł** z dopiskiem „punkty: −10,00 zł”. Karta `4242…`.
-5. Bilet z podsumowaniem: **kartą 79,00 zł · punktami 1000 pkt (10,00 zł) · zebrane punkty +790** i „Wysyłamy bilet także na Twój e-mail”.
-6. Resend → Emails: mail „Bilet XXXX-XXXX — IC 1500 …” (Delivered). Voucherify → Members: karta klienta z saldem 790 (+1000, −1000, +790).
-7. Nowa rezerwacja tym samym e-mailem: formularz pokazuje „Masz 790 pkt”.
+**1. Wyprzedany kurs i „Powiadom mnie” (≈ 1 min)**
+1. Rozkład → **R 10901 Warszawa Centralna → Warszawa Zachodnia** (`waitlist-test`, dwa miejsca, 29,00 zł). Zarezerwuj `1-1` i `1-2` dwoma e-mailami (`zajety1`, `zajety2`). Nie płać.
+2. Strona kursu: „**Wszystkie miejsca zajęte**” i formularz „Powiadom mnie, gdy zwolni się miejsce” nad mapą. Mapa dalej widoczna, ale miejsc nie da się kliknąć.
+3. Zapisz `delivered+kolejka1@resend.dev` → strona `/waitlist/<id>`: „**1.** w kolejce”, „Zachowaj ten adres”, „Wypisz mnie”.
+4. W drugiej karcie zapisz `bounced+kolejka@resend.dev` → „2.”, potem `delivered+kolejka2@resend.dev` → „3.”.
+5. Pokaż, że ten sam e-mail wielkimi literami daje **ten sam** adres kolejki — jedna osoba, jedno miejsce w kolejce.
 
-**2. Zakup bez punktów (≈ 45 s)**
-`delivered+demo2@resend.dev`, bez punktów → „Zapłać 89,00 zł” → bilet „kartą 89,00 zł · +890 pkt” → saldo 1890. Punkty liczymy tylko od części zapłaconej kartą, od pełnych złotych.
+**2. Zwolnienie miejsca — nikt nie odświeża (≈ 1,5 min opowieści, 2 min czekania)**
+Rezerwacje `zajety1` i `zajety2` wygasają po 2 minutach. Nie dotykamy niczego: co minutę cron-job.org woła `/api/cron/waitlist`.
+- Strona kolejki `kolejka1` sama zmienia się na „**Zwolniło się miejsce — Wagon 1, miejsce 1! Czeka na Ciebie do HH:MM**” i duży przycisk „Przejdź do płatności”.
+- Resend → Emails: mail „Zwolniło się miejsce — R 10901 …, zapłać do HH:MM” dla `kolejka1`. Mail dostała też `bounced+kolejka`, bo zwolniły się dwa miejsca.
 
-**3. Spóźniona płatność z punktami (≈ 30 s opowieści + wynik przygotowany wcześniej)**
-Otworzyłem stronę Stripe z punktami, czekałem ponad 2 minuty i zapłaciłem. Rezerwacja już wygasła, więc biletu nie ma, Stripe Dashboard pokazuje automatyczny zwrot pieniędzy, a punkty wróciły na kartę w Voucherify.
+**3. Odbity mail — miejsce dla następnej osoby (≈ 45 s)**
+Resend → Emails: mail do `bounced+kolejka` ma status **Bounced**, a Webhooks pokazuje `email.bounced` → 200. Strona kolejki `bounced+kolejka` pokazuje „Oferta przepadła”, a `kolejka2` dostała ofertę i mail, bez czekania na koniec 2 minut.
 
-**4. Sam atakuję system (≈ 1,5 min)**
+**4. Płatność punktami (≈ 1 min)**
+Strona kolejki `kolejka1` → „Przejdź do płatności” → baner „**Miejsce z listy oczekujących — czeka na Ciebie do HH:MM**” nad licznikiem → „Użyj wszystkich” → „Zapłać 19,00 zł” → `4242…` → bilet „kartą 19,00 zł · punktami 1000 pkt · +190 pkt”. Strona kolejki: „Kupiłeś bilet”.
+
+**5. „Wypisz mnie” (≈ 30 s)**
+Strona kolejki `kolejka2` (ma ofertę) → „Wypisz mnie” → potwierdzenie → „Wypisałeś się”. Nikt już nie czeka, więc miejsce wraca do puli: strona kursu znowu pokazuje mapę z wolnym miejscem.
+
+**6. Sam atakuję system (≈ 1 min)**
 ```bash
-node scripts/attack.mjs https://<adres>.vercel.app
+node scripts/attack.mjs https://projekt-pas.vercel.app
 ```
-Na żywo, obok kryteriów etapów I i II:
-- `GET /api/loyalty` nowego e-maila daje 1000 i tylko `{ email, points }`,
-- złe `points` (tekst, ułamek, ujemne) dają 400, ponad połowę ceny `POINTS_OVER_LIMIT`, a ponad saldo `INSUFFICIENT_POINTS`,
-- 5 równoległych „Zapłać” z 1000 pkt daje jeden adres płatności i jedno pobranie punktów,
-- inna liczba punktów po pierwszym „Zapłać” daje `POINTS_LOCKED`,
-- na końcu `N/N PASS` i szacunek wywołań Voucherify.
+Sekcja „Lista oczekujących”, obok kryteriów etapów I–III:
+- zapis na kurs z wolnymi miejscami → `409 EVENT_NOT_SOLD_OUT`, złe body → 400, złe id kolejki → 404,
+- 5 równoległych zapisów tego samego e-maila → jeden zapis,
+- 3 osoby → pozycje 1, 2, 3; w odpowiedzi nie ma e-maila ani imienia,
+- sfałszowany webhook Resend → 400, a zegar bez sekretu → 401,
+- na końcu `N/N PASS` i liczba maili z ofertą (szybki przebieg: 0).
 
-**5. Lista zagrożeń (≈ 1 min)**: tabela niżej, Z36–Z55.
-
-## Jak obroniliśmy zagrożenia Etapu III (CONTRACT.md §7)
+## Jak obroniliśmy zagrożenia Etapu IV (CONTRACT.md §7)
 
 | # | Zagrożenie | Obrona w jednym zdaniu |
 |---|---|---|
-| Z36 | Ten sam klient wydaje punkty naraz na dwie rezerwacje | Blokada wydawania na e-mail i świeże saldo z Voucherify tuż przed pobraniem, a portfel w Voucherify nie pozwala zejść poniżej zera. |
-| Z37 | Złe `points` (tekst, ułamek, ujemne, ponad połowę ceny) | Walidacja → 400, Voucherify nawet nie jest wołany. |
-| Z38 | Podwójne „Zapłać” z punktami | Atomowe zajęcie pobrania w rezerwacji: punkty schodzą raz, wszyscy dostają ten sam adres płatności. |
-| Z39 | Punkty pobrane, a klient nie zapłacił | Po wygaśnięciu punkty wracają na kartę — przy odczycie rezerwacji, salda, i raz dziennie w cronie. |
-| Z40 | Płatność kartą po wygaśnięciu rezerwacji z punktami | Zwrot punktów zamyka rezerwację, więc spóźniona płatność dostaje zwrot pieniędzy, a nie bilet za darmo. |
-| Z41 | Punkty za zakup naliczone dwa razy | Naliczenie zajmuje jeden wykonawca, a każda operacja ma unikalny opis sprawdzany przed ponowieniem. |
-| Z42 | Punkty liczone od całej ceny albo od groszy | Jeden wzór dla wszystkich: `floor(kwota kartą / 100) × 10`. |
-| Z43 | Voucherify nie działa albo limit 100/h | Płatność bez punktów działa jak w Etapie II, z punktami „Punkty chwilowo nie działają”, naliczenia i zwroty czekają na ponowienie. |
-| Z44 | Timeout przy pobraniu — nie wiadomo, czy punkty zeszły | Sprawdzamy historię transakcji karty po naszym opisie operacji, zanim spróbujemy drugi raz. |
-| Z45 | Zmiana liczby punktów po otwarciu strony Stripe | Punkty są zablokowane po pierwszym „Zapłać” (`409 POINTS_LOCKED`), a webhook sprawdza, że kwota to cena minus punkty. |
-| Z46 | Mail z biletem wysłany dwa razy | Atomowe zajęcie wysyłki i klucz idempotencji `ticket-<id>` w Resend. |
-| Z47 | Mail nie dochodzi (Resend nie działa, adres odrzucony) | Bilet działa bez maila; mail ponawiamy do 5 razy, odrzucony adres oznaczamy jako nieudany. |
-| Z48 | HTML albo link wstrzyknięty w imieniu do maila | Wszystkie dane klienta w mailu są escapowane. |
-| Z49 | Podgląd salda cudzego e-maila | Wymóg PDF; odpowiedź ma tylko `email` i `points`, z limitem ruchu. |
-| Z50 | Klucze Voucherify/Resend w repo albo w przeglądarce | Tylko zmienne środowiskowe serwera; treść błędów usług tylko w logach. |
-| Z51 | 1000 punktów powitalnych dodane dwa razy | Atomowe „zakładanie karty” w bazie; powitalne dokładnie raz na e-mail. |
-| Z52 | `Jan@Example.com` i `jan@example.com` jako dwa konta | E-mail zawsze po `trim` i małymi literami. |
-| Z53 | Kwota z body checkoutu (`{ "amount": 100 }`) | Z body liczy się tylko `points`, kwota zawsze z bazy. |
-| Z54 | Operacja przerwana w połowie (padła funkcja na Vercelu) | Kroki zawieszone dłużej niż 2 minuty przejmuje następny odczyt albo cron, po sprawdzeniu transakcji. |
-| Z55 | Voucherify przyjął pobranie, ale je odrzucił albo jeszcze przetwarza | Sesja Stripe ze zniżką dopiero po zatwierdzeniu (`APPROVED`); odrzucone → „za mało punktów”. |
+| Z56 | Zwolnione miejsce bierze zwykły klient, a nie pierwsza osoba z kolejki | Rezerwacja najpierw przesuwa kolejkę, a gdy ktoś czeka → `409` „Na ten kurs czeka kolejka”; kurs jest „wyprzedany”, dopóki ktoś czeka. |
+| Z57 | Dwie oferty na to samo miejsce albo dwie rezerwacje dla jednego zapisu | Kolejkę przesuwa jedna funkcja pod blokadą kursu, a unikalne indeksy miejsca i `waitlistId` łapią resztę. |
+| Z58 | Druga osoba dostaje miejsce przed pierwszą | Kolejność z atomowego licznika, który nigdy się nie zmienia; oferta zawsze dla najmniejszego numeru. |
+| Z59 | Zapis na kurs z wolnymi miejscami albo odjechany | `409 EVENT_NOT_SOLD_OUT` / `409 EVENT_DEPARTED`, sprawdzane po przesunięciu kolejki. |
+| Z60 | Ta sama osoba zapisuje się wiele razy | Unikalny indeks e-maila na kursie i e-mail małymi literami → ten sam zapis. |
+| Z61 | Zalewanie kolejki fikcyjnymi e-mailami | Limit ruchu, najwyżej 200 aktywnych zapisów na kurs, a odbity mail od razu oddaje miejsce. |
+| Z62 | Podgląd albo wypisanie cudzego zapisu | 128 losowych bitów w adresie, zły format → 404, odpowiedź bez e-maila i imienia. |
+| Z63 | Wypisanie w trakcie oferty, a potem płatność ze starej strony Stripe | Wypisanie zamyka rezerwację; spóźniona płatność dostaje zwrot, punkty wracają; opłacona → `409`, bilet zostaje. |
+| Z64 | Osoba z ofertą nie płaci | Oferta wygasa jak rezerwacja, a w ciągu minuty miejsce dostaje następna osoba. |
+| Z65 | Mail z ofertą nie dochodzi | Odbicie z webhooka, odmowa Resend albo 5 nieudanych prób → oferta przepada i miejsce idzie dalej. |
+| Z66 | Sfałszowany webhook „odbity”, żeby zabrać komuś miejsce | Podpis Svix na surowym body, porównanie stałoczasowe, znacznik czasu ±5 min → 400. |
+| Z67 | Resend ponawia webhook albo odbicie przychodzi przed zapisem id maila | Log zdarzeń po `svix-id`, przejścia warunkowe, a wczesne odbicie stosujemy po zapisie. |
+| Z68 | Mail z ofertą wysłany dwa razy | Atomowe zajęcie wysyłki i klucz idempotencji `offer-<rezerwacja>` w Resend. |
+| Z69 | Nikt nie odświeża strony | Zegar cron-job.org co minutę, zapasowy Vercel Cron raz dziennie, a kolejka rusza też przy każdym odczycie. |
+| Z70 | Funkcja pada w połowie tworzenia oferty | Blokada wygasa po 15 s, a następny przebieg kończy ofertę po unikalnym `waitlistId`. |
+| Z71 | Płatność punktami za miejsce z kolejki | Oferta to zwykła rezerwacja: wszystkie zasady punktów z Etapu III. |
+| Z72 | Kurs odjeżdża, a ludzie dalej czekają | Czekający przechodzą w „przepadło (odjazd)”, a oferta trwa najpóźniej do odjazdu. |
+| Z73 | Limit Resend (100 maili dziennie, `429`) | `429` → ponowienie, testy bez prawdziwego Resend, atak z budżetem 6 ofert. |
+| Z74 | HTML albo link wstrzyknięty w imieniu do maila z ofertą | Escape wszystkich danych klienta, link tylko z `APP_URL`. |
+| Z75 | Awaria kolejki psuje rozkład albo rezerwacje | Kolejka łapie własne błędy, a rozkład liczy wtedy „wyprzedany” z samych rezerwacji. |
 
-Z1–Z21 (Etap I) i Z22–Z35 (Etap II) działają dalej — tabela Etapu II: `git show 6865e21:DEMO.md`.
+Z1–Z35 (Etapy I–II) i Z36–Z55 (Etap III) działają dalej — tabele: `git show 6865e21:DEMO.md` i `git show f65ce2f:DEMO.md`.
 
 ## Pytania, które mogą paść
 
-**„Dlaczego punkty schodzą już przy »Zapłać«, a nie po płatności?”**
-Tak opisuje to karta B. Sesja Stripe jest na kwotę po odjęciu punktów, więc punkty muszą zejść wcześniej — inaczej klient mógłby zapłacić mniej, a punkty wydać jeszcze raz gdzie indziej.
+**„Co, gdy nikt nie odświeża strony?”**
+Kolejkę przesuwa zegar: cron-job.org co minutę woła `/api/cron/waitlist` z sekretem. Strona kolejki sama odpytuje serwer co 5 sekund, ale nie jest potrzebna — mail wychodzi z zegara. Pokazaliśmy to w punkcie 2: nikt niczego nie dotykał.
 
-**„A jeśli klient nie zapłaci?”**
-Punkty wracają na kartę 30 s po wygaśnięciu rezerwacji. Zwrot zamyka rezerwację, więc spóźniona płatność dostaje zwrot pieniędzy, a nie bilet.
+**„Co, gdy mail się odbije?”**
+Resend wysyła nam webhook `email.bounced`. Sprawdzamy podpis, oferta przepada od razu, a miejsce i mail dostaje następna osoba — bez czekania 2 minut. To samo, gdy Resend odrzuci adres od razu (np. adres spoza testowych) albo 5 razy z rzędu nie odpowie.
 
-**„Co, jeśli Voucherify padnie?”**
-Zakup bez punktów w ogóle go nie woła, więc działa jak w Etapie II. Z punktami klient widzi „Punkty chwilowo nie działają” i może zapłacić bez nich. Naliczenia po zakupie czekają i dochodzą przy kolejnym odczycie albo w cronie.
+**„Skąd wiecie, że mail nie doszedł?”**
+Z webhooka Resend, podpisanego przez Svix. Sprawdzamy podpis sami (HMAC-SHA256, porównanie stałoczasowe, znacznik czasu najwyżej 5 minut), więc ktoś z zewnątrz nie zabierze komuś miejsca sfałszowanym „odbiciem”. Każde zdarzenie zapisujemy pod jego `svix-id`, więc ponowienie Resend niczego nie zmienia dwa razy.
 
-**„Skąd pewność, że mail nie przyjdzie dwa razy?”**
-Wysyłkę zajmuje atomowo jeden proces, a Resend dostaje klucz idempotencji `ticket-<reservationId>` — drugi taki sam request przez 24 h niczego nie wysyła.
+**„Czy zwykły klient może podebrać miejsce z kolejki?”**
+Nie. Rezerwacja najpierw przesuwa kolejkę, a jeśli ktoś nadal czeka, dostaje `409` „Na ten kurs czeka kolejka — zapisz się na listę oczekujących”. Kurs pokazuje się jako wyprzedany, dopóki ktoś czeka.
 
-**„Skąd wiecie, ile macie punktów? Trzymacie saldo u siebie?”**
-Nie — źródłem prawdy jest Voucherify. U siebie pamiętamy tylko, ile punktów rezerwacja użyła i zebrała, mapę e-mail → karta i krótką pamięć podręczną salda, żeby zmieścić się w limicie 100 wywołań na godzinę.
+**„Co, gdy dwie osoby wypiszą się naraz?”**
+Każde wypisanie to jedno atomowe przejście z warunkiem na status, a ofertę zamyka się razem z rezerwacją. Po wypisaniu kolejkę przesuwa jedna funkcja pod blokadą kursu, więc zwolnione miejsca dostają kolejne osoby w kolejności zapisu — każda jedno, bez podwójnych ofert. Atak i testy sprawdzają równoległe wypisania i wypisanie w trakcie tworzenia oferty.
 
-**„PDF mówi o /v1/loyalties/members/…/balance, a wy?”**
-Nowe konta Voucherify mają już tylko Loyalty Hub v2 i dwóch modeli nie da się mieszać. Odpowiednikiem jest `POST /v2/…/cards/{cardId}/points`; zasady (punkty dodatnie dodają, ujemne odejmują) są te same.
+**„Co, gdy cron-job.org padnie?”**
+Kolejka dalej rusza przy każdym odczycie kursu, strony kolejki i przy próbie rezerwacji, a Vercel Cron raz dziennie robi zapasowy przebieg. Zaległe maile z ofertą wychodzą przy następnym przebiegu, dopóki oferta jest ważna.
+
+**„Po co osobny kurs waitlist-test?”**
+Ma dwa miejsca, więc wyprzedanie to dwie rezerwacje, a nie 40. Atak i demo używają tylko jego i nigdy za niego nie płacą automatycznie — opłacone miejsce nigdy nie wraca do puli, a po teście robimy reset.
