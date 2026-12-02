@@ -74,6 +74,19 @@ async function main() {
     );
   }
 
+  // [E4] Oferty w trakcie: ktoś z kolejki dostał miejsce i może właśnie płacić — po resecie jego rezerwacja
+  // zniknie, a płatność nie dostanie automatycznego zwrotu (jak przy otwartych sesjach Stripe wyżej).
+  const openOffers = await db.collection(WAITLIST_COLLECTION).countDocuments({
+    status: "offered",
+    offerExpiresAt: { $gt: new Date() },
+  });
+  if (openOffers > 0) {
+    console.log(
+      `UWAGA: ${openOffers} ofert z listy oczekujących w trakcie (offered, ważne). Te osoby dostały mail z linkiem ` +
+        "do zapłaty — po resecie link prowadzi donikąd. Poczekaj, aż oferty wygasną (TTL), albo uprzedź te osoby.",
+    );
+  }
+
   const { deletedCount } = await db.collection(RESERVATIONS_COLLECTION).deleteMany({});
   console.log(`Usunięte rezerwacje: ${deletedCount}`);
   const stripeEvents = await db.collection(STRIPE_EVENTS_COLLECTION).deleteMany({});
