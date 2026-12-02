@@ -155,7 +155,8 @@ export type CreateReservationBody = {
   email: string;
 };
 
-export type EventDetailsResponse = { event: TrainEvent; takenSeats: string[] };
+/** [E4] soldOut: każde miejsce zajęte albo ktoś czeka w kolejce (D24). */
+export type EventDetailsResponse = { event: TrainEvent; takenSeats: string[]; soldOut: boolean };
 
 export type CreateReservationResponse = { reservationId: string; expiresAt: string; amount: number };
 

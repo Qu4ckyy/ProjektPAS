@@ -62,6 +62,24 @@ export async function isSoldOut(event: Pick<TrainEvent, "_id" | "seats">, takenS
   return (await countWaiting(event._id)) > 0;
 }
 
+/**
+ * Zajętość kursu dla GET /api/events/:id i strony kursu: najpierw przesuwa kolejkę, potem takenSeats
+ * i soldOut (D24). Awaria kolejki nie psuje odpowiedzi — soldOut liczony z samych takenSeats (Z75).
+ */
+export async function getEventAvailability(
+  event: Pick<TrainEvent, "_id" | "seats">,
+): Promise<{ takenSeats: string[]; soldOut: boolean }> {
+  await processWaitlist(event._id);
+  const takenSeats = await getTakenSeats(event._id);
+  try {
+    return { takenSeats, soldOut: await isSoldOut(event, takenSeats) };
+  } catch (err) {
+    console.error(`[waitlist] soldOut dla ${event._id} bez kolejki:`, err);
+    const taken = new Set(takenSeats);
+    return { takenSeats, soldOut: event.seats.every((seatId) => taken.has(seatId)) };
+  }
+}
+
 /** §2: 1 + liczba waiting z mniejszym seq na tym kursie; inne statusy → null. */
 async function positionOf(entry: Pick<WaitlistEntry, "eventId" | "status" | "seq">): Promise<number | null> {
   if (entry.status !== "waiting") return null;
