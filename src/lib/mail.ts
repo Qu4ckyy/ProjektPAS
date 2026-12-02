@@ -6,7 +6,6 @@ import { ObjectId, type Collection } from "mongodb";
 import { getDb, RESEND_EVENTS_COLLECTION, RESERVATIONS_COLLECTION, WAITLIST_COLLECTION } from "@/lib/db";
 import { getEvent } from "@/lib/events";
 import { formatDate, formatPrice, formatTime } from "@/lib/format";
-import { markOfferUndeliverable } from "@/lib/offers";
 import { formatPoints } from "@/lib/points";
 import { seatLabel } from "@/lib/seats";
 import {
@@ -391,6 +390,16 @@ export function buildOfferEmail(entry: OfferEmailData, event: TrainEvent, baseUr
 </html>`;
 
   return { subject, html, text };
+}
+
+/**
+ * markOfferUndeliverable (karta B) ładowany przy wywołaniu, nie importem na górze: offers.ts importuje
+ * sendOfferEmail z mail.ts, więc statyczny import w drugą stronę robiłby cykl offers ↔ mail. Cykl działa
+ * w Next, ale psuje vi.mock("@/lib/mail") w testach karty B (offers.ts dostaje wtedy prawdziwy moduł).
+ */
+async function markOfferUndeliverable(waitlistId: string, reason: "bounced" | "failed"): Promise<void> {
+  const offers = await import("@/lib/offers");
+  await offers.markOfferUndeliverable(waitlistId, reason);
 }
 
 async function waitlistCollection(): Promise<Collection<WaitlistEntry>> {
