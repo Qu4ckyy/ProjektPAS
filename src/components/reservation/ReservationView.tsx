@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { apiFetch, NETWORK_MESSAGE } from "@/components/reservation/api";
 import { HoldView } from "@/components/reservation/HoldView";
+import { WaitlistOfferBanner } from "@/components/reservation/WaitlistOfferBanner";
 import { mapAction, Notice, TIMETABLE_ACTION } from "@/components/reservation/Notice";
 import { TicketView } from "@/components/reservation/TicketView";
 import { TripSummary } from "@/components/reservation/TripSummary";
@@ -117,6 +118,7 @@ export function ReservationView({ param }: { param: string }) {
       return (
         <div className="mx-auto max-w-xl space-y-6">
           <h1 className="text-2xl font-bold">Twoja rezerwacja</h1>
+          {state.reservation.fromWaitlist && <WaitlistOfferBanner expiresAt={state.reservation.expiresAt} />}
           <HoldView
             reservation={state.reservation}
             receivedAt={state.receivedAt}
