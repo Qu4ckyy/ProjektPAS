@@ -1,8 +1,7 @@
-// Mapa wagonu — karta A. Właściciel: Kamil. [E4] Wyprzedany kurs → „Powiadom mnie” zamiast mapy (§5).
+// Mapa wagonu — karta A. Właściciel: Kamil. [E4] Wyprzedany kurs → „Powiadom mnie” nad mapą (§5, D24).
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { SeatMap } from "@/components/events/SeatMap";
-import { WaitlistForm } from "@/components/waitlist/WaitlistForm";
 import { getEvent, hasDeparted } from "@/lib/events";
 import { formatDate, formatDuration, formatPrice, formatTime } from "@/lib/format";
 import { getEventAvailability } from "@/lib/waitlist";
@@ -54,22 +53,13 @@ export default async function EventPage({ params, searchParams }: Props) {
         </div>
       )}
 
-      {soldOut && !departed ? (
-        <>
-          <div role="status" className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-amber-900">
-            <strong>Wszystkie miejsca zajęte.</strong> Zapisz się na listę oczekujących — dostaniesz miejsce, gdy się
-            zwolni.
-          </div>
-          <div className="mx-auto max-w-xl">
-            <WaitlistForm eventId={event._id} />
-          </div>
-        </>
-      ) : (
-        <>
-          <p className="text-sm text-neutral-600">Wybierz wolne miejsce, żeby je zarezerwować.</p>
-          <SeatMap event={event} initialTakenSeats={takenSeats} initialWagon={initialWagon} departed={departed} />
-        </>
-      )}
+      <SeatMap
+        event={event}
+        initialTakenSeats={takenSeats}
+        initialSoldOut={soldOut}
+        initialWagon={initialWagon}
+        departed={departed}
+      />
     </div>
   );
 }
