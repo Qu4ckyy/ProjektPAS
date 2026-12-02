@@ -1,11 +1,18 @@
-// Atak na API wg kryteriów CEO (etapy I i II) i zagrożeń CONTRACT.md §7 — Etap III (punkty Voucherify, mail Resend).
-// Użycie: node scripts/attack.mjs [BASE_URL] [--slow] [--webhook-secret whsec_...] [--skip-b5] [--skip-loyalty]
+// Atak na API wg kryteriów CEO (etapy I i II) i zagrożeń CONTRACT.md §7 — Etap III (punkty Voucherify, mail Resend)
+// i [E4] Etap IV (lista oczekujących na kursie waitlist-test, mail z ofertą, webhook Resend, zegar).
+// Użycie: node scripts/attack.mjs [BASE_URL] [--slow] [--webhook-secret whsec_...] [--resend-webhook-secret whsec_...]
+//                                 [--skip-b5] [--skip-loyalty] [--skip-waitlist]
 //   BASE_URL          domyślnie http://localhost:3000
-//   --slow            dodatkowo A2, B4, C2, C4: czeka, aż rezerwacje wygasną (TTL serwera + ok. 20 s)
+//   --slow            dodatkowo A2, B4, C2, C4: czeka, aż rezerwacje wygasną (TTL serwera + ok. 20 s);
+//                     [E4] oferty z kolejki, Z56, Z57, wypisanie z ofertą, odbity mail z ofertą (Z65)
 //   --webhook-secret  TYLKO lokalnie: podpisuje własne zdarzenia Stripe tym sekretem (jak `stripe listen`)
 //                     i sprawdza przyjęcie płatności, powtórki, złą kwotę, C2 i C4 na płatnościach
+//   --resend-webhook-secret  [E4] TYLKO lokalnie: podpisuje własne email.bounced tym sekretem (serwer musi mieć
+//                     ten sam RESEND_WEBHOOK_SECRET) — lokalny MAIL_PROVIDER=log nic nie odbija
 //   --skip-b5         bez zalewania API (B5) — zużywa do 40 miejsc na czas TTL
 //   --skip-loyalty    bez scenariuszy punktów — zero wywołań Voucherify (sandbox: 100 na godzinę na projekt)
+//   --skip-waitlist   [E4] bez sekcji listy oczekujących (zero maili z ofertą)
+// Nigdy nie płacimy za miejsce waitlist-test: opłacone miejsce nigdy nie wraca do puli.
 // Czysty Node 20+, bez zależności. Exit code 1, jeśli cokolwiek padło.
 import { createHmac } from "node:crypto";
 
@@ -15,23 +22,30 @@ const option = (name) => {
   const i = args.indexOf(name);
   return i >= 0 ? args[i + 1] : undefined;
 };
-const VALUE_FLAGS = new Set(["--webhook-secret", "--ttl"]);
+const VALUE_FLAGS = new Set(["--webhook-secret", "--resend-webhook-secret", "--ttl"]);
 const positional = args.filter((a, i) => !a.startsWith("--") && !VALUE_FLAGS.has(args[i - 1]));
 const BASE = (positional[0] ?? "http://localhost:3000").replace(/\/$/, "");
 const SLOW = flag("--slow");
 const SKIP_B5 = flag("--skip-b5");
 const SKIP_LOYALTY = flag("--skip-loyalty");
+const SKIP_WAITLIST = flag("--skip-waitlist");
 const WEBHOOK_SECRET = option("--webhook-secret");
+const RESEND_WEBHOOK_SECRET = option("--resend-webhook-secret");
 const IS_LOCAL = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(BASE);
 
-if (WEBHOOK_SECRET && !IS_LOCAL) {
-  console.error("--webhook-secret wolno używać tylko z lokalnym serwerem (localhost) — nigdy na produkcji.");
+if ((WEBHOOK_SECRET || RESEND_WEBHOOK_SECRET) && !IS_LOCAL) {
+  console.error("--webhook-secret i --resend-webhook-secret wolno używać tylko z lokalnym serwerem (localhost) — nigdy na produkcji.");
   process.exit(2);
 }
 
 const CODE_REGEX = /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/;
 const LEAK_PATTERNS = [/\bat [\w.<>]+ \(/, /Error:/, /Mongo/i, /\/Users\//, /node_modules/, /\.tsx?:\d+/, /sk_(test|live)_/, /whsec_/];
 const EVENT_FIELDS = ["_id", "title", "startsAt", "seats", "price", "trainNumber", "from", "to", "arrivesAt", "wagons"];
+
+/** [E4] Kurs z dwoma miejscami do listy oczekujących (D32) — poza pulą miejsc zwykłych scenariuszy. */
+const WAITLIST_TEST_ID = "waitlist-test";
+/** [E4] Najwyżej tyle maili z ofertą na przebieg (Resend: 100 maili dziennie na zespół i CEO). */
+const OFFER_EMAIL_BUDGET = 6;
 
 /** Szacunek wywołań Voucherify, które wywołał atak (CONTRACT.md §3 „Budżet wywołań”). */
 let voucherifyCalls = 0;
@@ -147,6 +161,8 @@ async function loadEvents() {
   if (list.status !== 200 || !Array.isArray(list.body)) throw new Error(`GET /api/events → ${list.status}`);
   const pools = [];
   for (const event of list.body) {
+    // [E4] waitlist-test ma swoją sekcję — zwykłe scenariusze nie zajmują jego dwóch miejsc.
+    if (event._id === WAITLIST_TEST_ID) continue;
     if (new Date(event.startsAt).getTime() <= Date.now() + 10 * 60 * 1000) continue;
     const details = await get(`/api/events/${encodeURIComponent(event._id)}`);
     const taken = new Set(details.body?.takenSeats ?? []);
@@ -201,6 +217,45 @@ function signedEvent(reservationId, { amount, created = Math.floor(Date.now() / 
 const sendWebhook = ({ payload, signature }) =>
   request("POST", "/api/webhooks/stripe", { raw: payload, headers: { "stripe-signature": signature } });
 
+// --- [E4] Lista oczekujących ---
+
+/** Klient kolejki: testowy adres Resend (delivered — mail z ofertą dojdzie, bounced — odbije się). */
+const waitlistClient = (label, kind = "delivered") => {
+  clientCounter++;
+  return { customerName: `${label} ${clientCounter}`, email: `${kind}+atk-${RUN}-${clientCounter}@resend.dev` };
+};
+/** Każdy utworzony zapis — sprzątanie na końcu (DELETE). */
+const waitlistIds = new Set();
+/** Zapisy, które widzieliśmy z ofertą — każda oferta to jeden mail (budżet Resend). */
+const offersSeen = new Set();
+
+async function waitlistJoin(body, opts = {}) {
+  const r = await request("POST", `/api/events/${WAITLIST_TEST_ID}/waitlist`, { json: body, ...opts });
+  if (typeof r.body?.waitlistId === "string") waitlistIds.add(r.body.waitlistId);
+  return r;
+}
+async function waitlistGet(id) {
+  const r = await get(`/api/waitlist/${id}`);
+  if (r.body?.status === "offered") offersSeen.add(r.body.waitlistId);
+  return r;
+}
+const waitlistLeave = (id) => request("DELETE", `/api/waitlist/${id}`);
+
+/** Podpisany przez Svix email.bounced dla oferty (tylko lokalnie, D31) — jak robi to Resend. */
+function signedResendBounce(waitlistId) {
+  clientCounter++;
+  const body = JSON.stringify({
+    type: "email.bounced",
+    created_at: new Date().toISOString(),
+    data: { email_id: `re_attack_${RUN}_${clientCounter}`, to: ["bounced@resend.dev"], tags: { kind: "offer", waitlist_id: waitlistId } },
+  });
+  const id = `msg_attack_${RUN}_${clientCounter}`;
+  const ts = Math.floor(Date.now() / 1000);
+  const key = Buffer.from(RESEND_WEBHOOK_SECRET.replace(/^whsec_/, ""), "base64");
+  const sig = createHmac("sha256", key).update(`${id}.${ts}.${body}`).digest("base64");
+  return { raw: body, headers: { "svix-id": id, "svix-timestamp": String(ts), "svix-signature": `v1,${sig}` } };
+}
+
 // --- Scenariusze ---
 
 async function main() {
@@ -218,7 +273,11 @@ async function main() {
     list.status === 200 && list.body.every((e) => EVENT_FIELDS.every((f) => f in e) && Number.isInteger(e.price) && e.price > 0),
     `${list.body.length} kursów`,
   );
-  check("API", "GET /api/events/:id → { event, takenSeats }", main.details.status === 200 && Array.isArray(main.details.body?.takenSeats));
+  check(
+    "API",
+    "GET /api/events/:id → { event, takenSeats, soldOut }",
+    main.details.status === 200 && Array.isArray(main.details.body?.takenSeats) && typeof main.details.body?.soldOut === "boolean",
+  );
   check("Z13", "API kursów ma Cache-Control: no-store", /no-store/.test(main.details.headers.get("cache-control") ?? ""));
   const a1 = await get("/api/events/nie-ma-takiego");
   check("A1", "GET /api/events/nie-ma-takiego → 4xx", is4xx(a1) && isApiError(a1, "EVENT_NOT_FOUND"), `${a1.status}`);
@@ -376,6 +435,9 @@ async function main() {
   } else {
     note("bez --webhook-secret: przyjęcie płatności, powtórki i zła kwota nie są sprawdzane (lokalnie dodaj sekret, na produkcji zapłać kartą 4242 ręcznie).");
   }
+
+  const waitlistRun = SKIP_WAITLIST ? null : await waitlistFast(list);
+  if (SKIP_WAITLIST) note("pominięto listę oczekujących (--skip-waitlist).");
 
   let refundCase = null;
   if (!SKIP_LOYALTY) {
@@ -575,6 +637,8 @@ async function main() {
     }
   }
 
+  if (waitlistRun && SLOW) await waitlistSlow(waitlistRun);
+
   if (!SKIP_B5) {
     section("B5 — nadmiar ruchu");
     // Miejsce „drugiego klienta” odkładamy przed zalewem, żeby zalew go nie zajął.
@@ -640,10 +704,273 @@ async function main() {
   check("Z12", "żadna odpowiedź nie była 5xx", fiveXX.length === 0, fiveXX.map((r) => `${r.method} ${r.path.slice(0, 40)} → ${r.status}`).join(", "));
 }
 
+// --- [E4] Lista oczekujących: część szybka ---
+
+/**
+ * Walidacja, złe id, wyprzedanie waitlist-test dwiema rezerwacjami, zapisy (Z60, Z58), wypisanie.
+ * Zwraca stan do części --slow albo null, gdy sekcja pominięta. Nigdy nie płaci za miejsce waitlist-test.
+ */
+async function waitlistFast(list) {
+  section("Lista oczekujących — zapis, pozycja, wypisanie (Etap IV)");
+  const W = list.body.find((e) => e._id === WAITLIST_TEST_ID);
+  check(
+    "E4",
+    `GET /api/events zawiera ${WAITLIST_TEST_ID} z dokładnie dwoma miejscami`,
+    W && Array.isArray(W.seats) && W.seats.length === 2,
+    W ? JSON.stringify(W.seats) : "brak kursu — zrób npm run seed",
+  );
+  if (!W) return null;
+  const path = `/api/events/${WAITLIST_TEST_ID}`;
+  const start = await get(path);
+  check("D24", `GET ${path} ma soldOut (boolean)`, start.status === 200 && typeof start.body?.soldOut === "boolean", `${start.body?.soldOut}`);
+
+  // Stan startowy: oba miejsca wolne i nikt nie czeka — inaczej wyniki zależałyby od poprzedniego przebiegu.
+  if ((start.body?.takenSeats ?? []).length > 0 || start.body?.soldOut !== false) {
+    note(
+      `SKIP sekcji listy oczekujących: ${WAITLIST_TEST_ID} nie jest wolny (takenSeats ${JSON.stringify(start.body?.takenSeats)}, ` +
+        `soldOut ${start.body?.soldOut}) — zrób reset albo poczekaj TTL.`,
+    );
+    return null;
+  }
+
+  const notSold = await waitlistJoin(waitlistClient("Kolejka"));
+  check("Z59", "zapis na kurs z wolnymi miejscami → 409 EVENT_NOT_SOLD_OUT", notSold.status === 409 && isApiError(notSold, "EVENT_NOT_SOLD_OUT"), `${notSold.status}`);
+  const noEvent = await request("POST", "/api/events/nie-ma-takiego-kursu/waitlist", { json: waitlistClient("Kolejka") });
+  check("E4", "zapis na nieistniejący kurs → 404 EVENT_NOT_FOUND", noEvent.status === 404 && isApiError(noEvent, "EVENT_NOT_FOUND"), `${noEvent.status}`);
+
+  const okPerson = waitlistClient("Kolejka");
+  for (const [label, opts] of [
+    ["puste body", { raw: "" }],
+    ["{}", { json: {} }],
+    ["liczby zamiast tekstu", { json: { email: 123, customerName: 456 } }],
+    ["imię 101 znaków", { json: { ...okPerson, customerName: "x".repeat(101) } }],
+    ["e-mail 300 znaków", { json: { ...okPerson, email: `${"a".repeat(290)}@example.com` } }],
+    ["zły e-mail", { json: { ...okPerson, email: "to-nie-mail" } }],
+    ['e-mail {"$ne":null}', { json: { ...okPerson, email: { $ne: null } } }],
+    ["nie-JSON", { raw: "email=jan@example.com" }],
+    ["[]", { raw: "[]" }],
+  ]) {
+    const r = await request("POST", `/api/events/${WAITLIST_TEST_ID}/waitlist`, opts);
+    check("Z6", `zapis: ${label} → 400`, r.status === 400 && isApiError(r, "VALIDATION_ERROR"), `${r.status}`);
+  }
+
+  for (const [label, id] of [
+    ["abc", "abc"],
+    ["ObjectId", "0123456789abcdef01234567"],
+    ['{"$ne":null} zakodowane', encodeURIComponent('{"$ne":null}')],
+    ["300 znaków", "a".repeat(300)],
+    ["32 hex bez zapisu", "0".repeat(32)],
+  ]) {
+    const g = await get(`/api/waitlist/${id}`);
+    const d = await waitlistLeave(id);
+    check(
+      "Z62",
+      `GET i DELETE /api/waitlist/${label} → 404, nigdy 5xx`,
+      g.status === 404 && d.status === 404 && isApiError(g, "WAITLIST_NOT_FOUND") && isApiError(d, "WAITLIST_NOT_FOUND"),
+      `${g.status}/${d.status}`,
+    );
+  }
+
+  // Wyprzedanie: dwie zwykłe rezerwacje (nieopłacone — same wygasną po TTL).
+  const holders = [];
+  for (const seatId of W.seats) holders.push(await reserve({ eventId: WAITLIST_TEST_ID, seatId, ...client("Kolejka-miejsce") }));
+  check("E4", `zajęcie obu miejsc ${WAITLIST_TEST_ID} → 201 ×2`, holders.every((r) => r.status === 201), holders.map((r) => r.status).join("/"));
+  const sold = await get(path);
+  check("D24", "oba miejsca zajęte → soldOut: true", sold.body?.soldOut === true, `${sold.body?.soldOut}`);
+
+  // Z60: 5 równoległych zapisów tego samego e-maila (różna wielkość liter) → jeden zapis.
+  const p1 = waitlistClient("Kolejka-1");
+  const variants = [p1.email, p1.email.toUpperCase(), ` ${p1.email} `, p1.email.replace("delivered", "Delivered"), p1.email];
+  const same = await Promise.all(variants.map((email) => waitlistJoin({ customerName: p1.customerName, email })));
+  const sameIds = new Set(same.map((r) => r.body?.waitlistId));
+  check(
+    "Z60",
+    "5 równoległych zapisów tego samego e-maila (różna wielkość liter) → jeden waitlistId, jedno 201",
+    sameIds.size === 1 && same.filter((r) => r.status === 201).length === 1 && same.every((r) => r.status === 200 || r.status === 201),
+    JSON.stringify(countBy(same.map((r) => r.status))),
+  );
+  const p1Id = same[0].body?.waitlistId;
+  check("D33", "waitlistId to 32 znaki hex", /^[0-9a-f]{32}$/.test(p1Id ?? ""), p1Id);
+
+  // Z58: trzy osoby → pozycje 1, 2, 3.
+  const p2 = waitlistClient("Kolejka-2");
+  const p3 = waitlistClient("Kolejka-3");
+  const r2 = await waitlistJoin(p2);
+  const r3 = await waitlistJoin(p3);
+  const pos1 = await waitlistGet(p1Id);
+  check(
+    "Z58",
+    "3 różne e-maile → pozycje 1, 2, 3",
+    pos1.body?.position === 1 && r2.status === 201 && r2.body?.position === 2 && r3.status === 201 && r3.body?.position === 3,
+    `${pos1.body?.position}, ${r2.body?.position}, ${r3.body?.position}`,
+  );
+  const p2Id = r2.body?.waitlistId;
+  const p3Id = r3.body?.waitlistId;
+  check(
+    "Z62",
+    "GET kolejki bez e-maila i imienia (jawna lista pól)",
+    pos1.status === 200 &&
+      Object.keys(pos1.body ?? {}).sort().join() === "eventId,position,status,waitlistId" &&
+      !pos1.text.includes("@") &&
+      !pos1.text.includes(p1.customerName),
+    Object.keys(pos1.body ?? {}).join(","),
+  );
+  check("Z13", "API kolejki ma Cache-Control: no-store", /no-store/.test(pos1.headers.get("cache-control") ?? ""));
+
+  const stranger = await reserve({ eventId: WAITLIST_TEST_ID, seatId: W.seats[0], ...client("Obcy") });
+  check("Z56", "zwykła rezerwacja zajętego miejsca → 409 SEAT_TAKEN", stranger.status === 409 && isApiError(stranger, "SEAT_TAKEN"), `${stranger.status}`);
+
+  const left = await waitlistLeave(p2Id);
+  const p3After = await waitlistGet(p3Id);
+  check(
+    "D30",
+    "DELETE osoby 2 → left; osoba 3 ma pozycję 2",
+    left.status === 200 && left.body?.status === "left" && left.body?.position === null && p3After.body?.position === 2,
+    `${left.status} ${left.body?.status}, osoba 3: ${p3After.body?.position}`,
+  );
+  const leftAgain = await waitlistLeave(p2Id);
+  check("D30", "DELETE drugi raz → 200 left bez zmian", leftAgain.status === 200 && leftAgain.body?.status === "left", `${leftAgain.status}`);
+
+  section("Webhook Resend i zegar (Etap IV)");
+  const bounce = JSON.stringify({ type: "email.bounced", data: { email_id: "re_x", tags: { waitlist_id: p1Id } } });
+  const noSig = await request("POST", "/api/webhooks/resend", { raw: bounce });
+  check("Z66", "webhook Resend bez podpisu → 400 INVALID_SIGNATURE", noSig.status === 400 && isApiError(noSig, "INVALID_SIGNATURE"), `${noSig.status}`);
+  const forgedSig = await request("POST", "/api/webhooks/resend", {
+    raw: bounce,
+    headers: {
+      "svix-id": `msg_forged_${RUN}`,
+      "svix-timestamp": String(Math.floor(Date.now() / 1000)),
+      "svix-signature": `v1,${Buffer.from("sfalszowany-podpis-32-bajty-xxxx").toString("base64")}`,
+    },
+  });
+  check("Z66", "webhook Resend ze sfałszowanym podpisem → 400", forgedSig.status === 400 && isApiError(forgedSig, "INVALID_SIGNATURE"), `${forgedSig.status}`);
+  check("Z66", "po sfałszowanym odbiciu osoba 1 dalej czeka", (await waitlistGet(p1Id)).body?.status === "waiting");
+  const cron = await get("/api/cron/waitlist");
+  const cronBad = await request("GET", "/api/cron/waitlist", { headers: { authorization: "Bearer zly-sekret" } });
+  check("Z69", "GET /api/cron/waitlist bez sekretu i ze złym → 401", cron.status === 401 && cronBad.status === 401, `${cron.status}/${cronBad.status}`);
+
+  return { W, holders, p1Id, p3Id };
+}
+
+// --- [E4] Lista oczekujących: część --slow (wygasanie, oferty, odbity mail) ---
+
+async function waitlistSlow({ W, holders, p1Id, p3Id }) {
+  section("--slow: lista oczekujących — oferty (Z56, Z57, Z63, Z64, Z65)");
+  const path = `/api/events/${WAITLIST_TEST_ID}`;
+  const lastExpiry = Math.max(...holders.map((h) => Date.parse(h.body?.expiresAt ?? "")));
+  const offset = Date.parse((await get(`/api/reservations/${holders[0].body?.reservationId}`)).body?.serverNow) - Date.now();
+  const wait = lastExpiry + 15_000 - (Date.now() + offset);
+  if (wait > 0) {
+    console.log(`      … czekam ${Math.round(wait / 1000)} s (TTL + 15 s), bez płacenia — miejsca ${WAITLIST_TEST_ID} wygasają`);
+    await sleep(wait);
+  }
+
+  // Z64: wygasłe miejsca idą do kolejki. Dwie osoby czekają, dwa miejsca → obie dostają ofertę.
+  const o1 = await waitlistGet(p1Id);
+  check(
+    "Z64",
+    "po TTL + 15 s osoba 1 → offered z reservationId i offerExpiresAt",
+    o1.body?.status === "offered" && /^[0-9a-f]{24}$/.test(o1.body?.reservationId ?? "") && !Number.isNaN(Date.parse(o1.body?.offerExpiresAt ?? "")),
+    `${o1.body?.status}`,
+  );
+  const o3 = await waitlistGet(p3Id);
+  check(
+    "Z64",
+    "osoba 3 → offered drugiego miejsca (dwa miejsca, dwie osoby)",
+    o3.body?.status === "offered" && o3.body?.reservationId !== o1.body?.reservationId,
+    `${o3.body?.status}`,
+  );
+  const offer1 = await get(`/api/reservations/${o1.body?.reservationId}`);
+  check("D25", "oferta to zwykła rezerwacja held z fromWaitlist", offer1.body?.status === "held" && offer1.body?.fromWaitlist === true && offer1.body?.amount === W.price);
+
+  // Następne osoby: bounced (odbity mail z ofertą) i delivered — czekają, bo oba miejsca mają oferty.
+  const bounced = await waitlistJoin(waitlistClient("Kolejka-odbity", "bounced"));
+  const p5 = await waitlistJoin(waitlistClient("Kolejka-5"));
+  const bouncedId = bounced.body?.waitlistId;
+  const p5Id = p5.body?.waitlistId;
+  check("Z58", "kolejni w kolejce: bounced → pozycja 1, następny → 2", bounced.body?.position === 1 && p5.body?.position === 2, `${bounced.body?.position}, ${p5.body?.position}`);
+
+  // Z56: zwolnione miejsce nie dla obcego, gdy ktoś czeka (D28).
+  const freedSeat = offer1.body?.seatId ?? W.seats[0];
+  const stranger = await reserve({ eventId: WAITLIST_TEST_ID, seatId: freedSeat, ...client("Obcy") });
+  check("Z56", "obcy na miejsce z oferty, gdy ktoś czeka → 409 SEAT_TAKEN", stranger.status === 409 && isApiError(stranger, "SEAT_TAKEN"), `${stranger.status} ${stranger.body?.message ?? ""}`);
+
+  // Z57: 5 równoległych odczytów → nadal jedna oferta na osobę i jedna rezerwacja na miejsce.
+  const par = await Promise.all([...Array(5)].flatMap(() => [waitlistGet(p1Id), waitlistGet(p3Id), get(path)]));
+  const p1Res = new Set(par.filter((_, i) => i % 3 === 0).map((r) => r.body?.reservationId));
+  const p3Res = new Set(par.filter((_, i) => i % 3 === 1).map((r) => r.body?.reservationId));
+  const seatsNow = await Promise.all([...p1Res, ...p3Res].map((id) => get(`/api/reservations/${id}`)));
+  check(
+    "Z57",
+    "5× równolegle GET kolejki i kursu → jedna oferta na osobę, każda na innym miejscu",
+    p1Res.size === 1 && p3Res.size === 1 && new Set(seatsNow.map((r) => r.body?.seatId)).size === 2,
+    `${p1Res.size}/${p3Res.size}, miejsca ${seatsNow.map((r) => r.body?.seatId).join(",")}`,
+  );
+
+  // Z63: wypisanie osoby z ofertą → left, rezerwacja oferty zamknięta, miejsce dla następnej (bounced).
+  const left = await waitlistLeave(p1Id);
+  const closed = await get(`/api/reservations/${o1.body?.reservationId}`);
+  check(
+    "Z63",
+    "DELETE osoby z ofertą → left, rezerwacja oferty wygasła",
+    left.status === 200 && left.body?.status === "left" && closed.body?.status === "expired",
+    `${left.status} ${left.body?.status}, rezerwacja ${closed.body?.status}`,
+  );
+  const leftAt = Date.now();
+
+  // Z65: odbity mail z ofertą → missed (undeliverable) i miejsce dla następnej osoby.
+  let bouncedState = await waitlistGet(bouncedId);
+  // Na produkcji odbicie z Resend może przyjść już w tej chwili — wtedy zapis jest od razu missed.
+  check(
+    "Z63",
+    "zwolnione miejsce od razu dla następnej osoby (bounced) → offered",
+    bouncedState.body?.status === "offered" || (!IS_LOCAL && bouncedState.body?.status === "missed"),
+    `${bouncedState.body?.status}`,
+  );
+  if (RESEND_WEBHOOK_SECRET) {
+    const signed = signedResendBounce(bouncedId);
+    const hook = await request("POST", "/api/webhooks/resend", signed);
+    const again = await request("POST", "/api/webhooks/resend", signed);
+    check("Z67", "podpisany email.bounced → 200; ten sam svix-id drugi raz → 200", hook.status === 200 && again.status === 200, `${hook.status}/${again.status}`);
+  } else if (IS_LOCAL) {
+    note("lokalnie bez --resend-webhook-secret odbicie maila (Z65) nie przyjdzie — MAIL_PROVIDER=log niczego nie odbija.");
+  }
+  if (RESEND_WEBHOOK_SECRET || !IS_LOCAL) {
+    for (let i = 0; i < 60 && bouncedState.body?.status === "offered"; i++) {
+      await sleep(2000);
+      bouncedState = await waitlistGet(bouncedId);
+    }
+    const tookS = ((Date.now() - leftAt) / 1000).toFixed(1);
+    check("Z65", `odbity mail z ofertą → missed w ciągu ~60 s (${tookS} s)`, bouncedState.body?.status === "missed", `${bouncedState.body?.status} po ${tookS} s`);
+    const next = await waitlistGet(p5Id);
+    check("Z65", "miejsce po odbitym mailu dostaje następna osoba → offered", next.body?.status === "offered", `${next.body?.status}`);
+  }
+
+  // Wypisanie wszystkich ofert → nikt nie czeka, miejsca wracają do puli.
+  for (const id of [p5Id, bouncedId, p3Id]) await waitlistLeave(id);
+  const end = await get(path);
+  check("D30", "po wypisaniu wszystkich ofert → soldOut false, miejsca wróciły do puli", end.body?.soldOut === false && (end.body?.takenSeats ?? []).length === 0, `${end.body?.soldOut} ${JSON.stringify(end.body?.takenSeats)}`);
+}
+
+/** Sprzątanie: DELETE wszystkich zapisów ataku (rezerwacje same wygasną). Opłaconych nie ma. */
+async function waitlistCleanup() {
+  if (waitlistIds.size === 0) return;
+  for (const id of waitlistIds) await waitlistLeave(id).catch(() => {});
+  console.log(`\nSprzątanie listy oczekujących: wypisano ${waitlistIds.size} zapisów ataku.`);
+}
+
 try {
   await main();
 } catch (err) {
   check("!!!", "atak przerwany", false, err instanceof Error ? err.message : String(err));
+} finally {
+  await waitlistCleanup();
+}
+
+if (!SKIP_WAITLIST) {
+  const offers = offersSeen.size;
+  note(`maile z ofertą w tym przebiegu: ${offers} (budżet ${OFFER_EMAIL_BUDGET}, Resend: 100 maili dziennie na zespół i CEO).`);
+  check("Z73", `najwyżej ${OFFER_EMAIL_BUDGET} maili z ofertą na przebieg`, offers <= OFFER_EMAIL_BUDGET, `${offers}`);
 }
 
 if (rateLimitWaits) note(`${rateLimitWaits}× czekałem na Retry-After (limit 40 / 10 s działa także na moje scenariusze).`);
