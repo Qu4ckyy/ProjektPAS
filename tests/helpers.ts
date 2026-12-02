@@ -6,7 +6,15 @@ import { GET as getReservationRoute } from "@/app/api/reservations/[id]/route";
 import { POST as purchaseRoute } from "@/app/api/reservations/[id]/purchase/route";
 import { POST as createRoute } from "@/app/api/reservations/route";
 import { GET as getTicketRoute } from "@/app/api/tickets/[code]/route";
-import { getDb, LOYALTY_MEMBERS_COLLECTION, RESERVATIONS_COLLECTION, STRIPE_EVENTS_COLLECTION } from "@/lib/db";
+import {
+  getDb,
+  LOYALTY_MEMBERS_COLLECTION,
+  RESEND_EVENTS_COLLECTION,
+  RESERVATIONS_COLLECTION,
+  STRIPE_EVENTS_COLLECTION,
+  WAITLIST_COLLECTION,
+  WAITLIST_STATE_COLLECTION,
+} from "@/lib/db";
 import { EVENTS_COLLECTION } from "@/lib/events";
 import { loyaltyTiming } from "@/lib/loyalty";
 import { acceptPayment } from "@/lib/payments";
@@ -52,6 +60,18 @@ export const FUTURE_EVENT = testEvent("test-future", new Date(Date.now() + 30 * 
 /** Kurs, który odjechał godzinę temu (Z9). */
 export const DEPARTED_EVENT = testEvent("test-departed", new Date(Date.now() - HOUR));
 
+/** [E4] Cena miejsca w kursie z listą oczekujących (jak waitlist-test, D32). */
+export const WAITLIST_TEST_PRICE = 2900;
+const WAITLIST_WAGONS: Wagon[] = [{ number: 1, seats: 2 }];
+
+/** [E4] Kurs za 30 dni z dwoma miejscami ("1-1", "1-2") — dwie rezerwacje go wyprzedają. */
+export const WAITLIST_EVENT: TrainEvent = {
+  ...testEvent("test-waitlist", new Date(Date.now() + 30 * 24 * HOUR)),
+  price: WAITLIST_TEST_PRICE,
+  wagons: WAITLIST_WAGONS,
+  seats: ["1-1", "1-2"],
+};
+
 export async function reservationsCollection(): Promise<Collection<Reservation>> {
   const db = await getDb();
   // Bezpiecznik: testy kasują rezerwacje — tylko w bazie testowej.
@@ -63,18 +83,24 @@ export async function reservationsCollection(): Promise<Collection<Reservation>>
 
 /**
  * Wstawia kursy testowe (idempotentnie), czyści rezerwacje, log zdarzeń Stripe i konta punktowe
- * (Mongo + provider memory + blokada po 429). deleteMany, nie drop — drop usuwa indeksy.
+ * (Mongo + provider memory + blokada po 429), [E4] listę oczekujących, liczniki kolejek i log Resend.
+ * deleteMany, nie drop — drop usuwa indeksy.
  */
 export async function resetTestData(): Promise<void> {
   const reservations = await reservationsCollection();
   const db = await getDb();
   const events = db.collection<TrainEvent>(EVENTS_COLLECTION);
   await Promise.all(
-    [FUTURE_EVENT, DEPARTED_EVENT].map((event) => events.replaceOne({ _id: event._id }, event, { upsert: true })),
+    [FUTURE_EVENT, DEPARTED_EVENT, WAITLIST_EVENT].map((event) =>
+      events.replaceOne({ _id: event._id }, event, { upsert: true }),
+    ),
   );
   await reservations.deleteMany({});
   await db.collection(LOYALTY_MEMBERS_COLLECTION).deleteMany({});
   await db.collection(STRIPE_EVENTS_COLLECTION).deleteMany({});
+  await db.collection(WAITLIST_COLLECTION).deleteMany({});
+  await db.collection(WAITLIST_STATE_COLLECTION).deleteMany({});
+  await db.collection(RESEND_EVENTS_COLLECTION).deleteMany({});
   resetMemoryLoyalty();
   resetVoucherifyRateLimit();
 }

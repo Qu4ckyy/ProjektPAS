@@ -23,7 +23,8 @@ export const POST = withErrorHandling("POST /api/reservations", async (req: Requ
   const result = await createReservation(input.value);
   if (!result.ok) {
     const { status, message } = RESERVATION_ERRORS[result.error];
-    return jsonError(status, result.error, message);
+    // [E4] SEAT_TAKEN z kolejką ma własny komunikat (D28).
+    return jsonError(status, result.error, result.message ?? message);
   }
   const res: CreateReservationResponse = {
     reservationId: result.reservationId,

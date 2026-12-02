@@ -16,7 +16,7 @@ const timeFormatter = new Intl.DateTimeFormat("pl-PL", {
   minute: "2-digit",
 });
 
-/** "czw., 4 grudnia 2026" */
+/** "pt., 4 czerwca 2027" */
 export function formatDate(iso: string | Date): string {
   return dateFormatter.format(new Date(iso));
 }

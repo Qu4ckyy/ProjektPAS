@@ -3,7 +3,8 @@
 import { MongoServerError, type Collection } from "mongodb";
 import { getDb } from "@/lib/db";
 
-export type RateLimitBucket = "reservations" | "checkout" | "loyalty"; // [E3] loyalty: saldo i podpowiedź punktów
+// [E3] loyalty: saldo i podpowiedź punktów; [E4] waitlist: wspólny dla POST, GET i DELETE listy oczekujących.
+export type RateLimitBucket = "reservations" | "checkout" | "loyalty" | "waitlist";
 
 export type RateLimitResult = { ok: true } | { ok: false; retryAfterSeconds: number };
 

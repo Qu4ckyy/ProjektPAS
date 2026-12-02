@@ -61,6 +61,30 @@ Punkty prowadzi Voucherify (Loyalty Hub, program „Konduktor punkty”), maile 
 - **Resend bez własnej domeny** dostarcza tylko na adres właściciela konta i adresy testowe: `delivered@resend.dev` (doręczony), `bounced@resend.dev` (odrzucony), z dowolną etykietą po `+`, np. `delivered+jan@resend.dev`. Inny adres → mail „failed”, bilet działa normalnie.
 - Na Vercelu kod zawsze używa `voucherify` i `resend` — `memory` i `log` są tam ignorowane.
 
+## Lista oczekujących lokalnie (Etap IV)
+
+Kurs **`waitlist-test`** (R 10901 Warszawa Centralna → Warszawa Zachodnia) ma tylko dwa miejsca, `1-1` i `1-2`, więc łatwo go wyprzedać. Po `git pull` wgraj kursy od nowa: `npm run seed` (kursy przechodzą na czerwiec 2027, stare grudniowe znikają).
+
+W `.env.local` ustaw krótki czas rezerwacji i sekret zegara:
+
+```
+RESERVATION_TTL_SECONDS=60
+CRON_SECRET=dowolny-lokalny-ciag-min-32-znaki-1234567890
+```
+
+1. `npm run dev`, otwórz `/events/waitlist-test` i zarezerwuj `1-1` i `1-2` z dwóch różnych e-maili (np. `delivered+a@resend.dev`, `delivered+b@resend.dev`). Nie płać.
+2. Odśwież `/events/waitlist-test` — zamiast mapy jest „Wszystkie miejsca zajęte” i formularz „Powiadom mnie”. Zapisz się, np. jako `delivered+w1@resend.dev`; trafisz na stronę kolejki `/waitlist/<id>` z pozycją. Drugi zapis (inny e-mail) dostaje pozycję 2.
+3. Po TTL + 10 s (D27) odśwież stronę kolejki albo puść zegar ręcznie:
+
+   ```bash
+   curl -H "Authorization: Bearer $CRON_SECRET" localhost:3000/api/cron/waitlist
+   ```
+
+4. Strona kolejki pokazuje „Zwolniło się miejsce” i „Przejdź do płatności”, a w konsoli serwera jest mail z ofertą (`MAIL_PROVIDER=log`). Dalej płacisz jak zwykle (Stripe `4242 4242 4242 4242`).
+5. „Wypisz mnie” w trakcie oferty oddaje miejsce następnej osobie, a gdy nikt nie czeka — wraca do puli (`soldOut: false`).
+
+Zegar na produkcji to cron-job.org co minutę (`GET /api/cron/waitlist` z tym samym nagłówkiem) i zapasowy Vercel Cron raz dziennie.
+
 ## Kto co zrobił (Etap I)
 
 | Osoba | Karta | PR |

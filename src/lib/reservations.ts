@@ -7,8 +7,10 @@ import { runAfterResponse } from "@/lib/after";
 import { getEvent, hasDeparted } from "@/lib/events";
 import { earnForPurchase, settleLoyalty } from "@/lib/loyalty";
 import { sendTicketEmail } from "@/lib/mail";
+import { processWaitlist } from "@/lib/offers";
 import { syncCheckoutSession } from "@/lib/payments";
 import { isReservationId, normalizeTicketCode } from "@/lib/validation";
+import { countWaiting } from "@/lib/waitlist";
 import type {
   CreateReservationBody,
   ErrorCode,
@@ -34,7 +36,11 @@ export const RESERVATION_ERRORS = {
 export type CreateReservationResult =
   /** replay: identyczne żądanie trafiło w istniejącą rezerwację tej samej osoby (D6) → 200 zamiast 201. */
   | { ok: true; replay: boolean; reservationId: string; expiresAt: Date; amount: number }
-  | { ok: false; error: "EVENT_NOT_FOUND" | "INVALID_SEAT" | "EVENT_DEPARTED" | "SEAT_TAKEN" };
+  /** [E4] message: komunikat inny niż w RESERVATION_ERRORS (SEAT_TAKEN, gdy na kurs czeka kolejka — D28). */
+  | { ok: false; error: "EVENT_NOT_FOUND" | "INVALID_SEAT" | "EVENT_DEPARTED" | "SEAT_TAKEN"; message?: string };
+
+/** [E4] D28: wolne miejsce, na które czeka kolejka, należy do kolejki. */
+export const WAITLIST_SEAT_TAKEN_MESSAGE = "Na ten kurs czeka kolejka — zapisz się na listę oczekujących.";
 
 /** Insert → blokada → ponowny insert: blokująca rezerwacja może wygasnąć tuż przed nami. */
 const MAX_INSERT_ATTEMPTS = 3;
@@ -81,6 +87,11 @@ export async function getTakenSeats(eventId: string): Promise<string[]> {
   return seats.sort();
 }
 
+/** Aktywna rezerwacja tego miejsca należy do tej samej osoby (D6) — powtórka zamiast nowej rezerwacji. */
+function isSamePerson(holder: Pick<Reservation, "customerName" | "email">, customerName: string, email: string): boolean {
+  return holder.customerName === customerName && holder.email.toLowerCase() === email.toLowerCase();
+}
+
 /**
  * Rezerwacja miejsca. Input po validateReservationBody (stringi, trim, e-mail małymi literami).
  * Przed podwójną rezerwacją chroni unikalny indeks: przy równoległych żądaniach dokładnie jeden
@@ -96,6 +107,27 @@ export async function createReservation(input: CreateReservationBody): Promise<C
   if (hasDeparted(event)) return { ok: false, error: "EVENT_DEPARTED" };
 
   const reservations = await reservationsCollection();
+
+  // [E4] D28: gdy na kurs ktoś czeka, najpierw przesuwamy kolejkę; jeśli nadal ktoś czeka, wolne
+  // miejsce należy do kolejki. Powtórka rezerwacji, którą ta osoba już ma (np. właściciel oferty), jak dotąd.
+  if ((await countWaiting(event._id)) > 0) {
+    await processWaitlist(event._id);
+    if ((await countWaiting(event._id)) > 0) {
+      const holder = await reservations.findOne({ eventId: event._id, seatId, active: true });
+      const holds = holder && (holder.status === "paid" || holder.expiresAt > new Date());
+      if (holder && holds && isSamePerson(holder, customerName, email)) {
+        return {
+          ok: true,
+          replay: true,
+          reservationId: holder._id.toHexString(),
+          expiresAt: holder.expiresAt,
+          amount: holder.amount,
+        };
+      }
+      return { ok: false, error: "SEAT_TAKEN", message: WAITLIST_SEAT_TAKEN_MESSAGE };
+    }
+  }
+
   await releaseExpired(event._id, seatId);
 
   for (let attempt = 0; attempt < MAX_INSERT_ATTEMPTS; attempt++) {
@@ -130,7 +162,7 @@ export async function createReservation(input: CreateReservationBody): Promise<C
       await releaseExpired(event._id, seatId);
       continue;
     }
-    if (holder.customerName === customerName && holder.email.toLowerCase() === email.toLowerCase()) {
+    if (isSamePerson(holder, customerName, email)) {
       return {
         ok: true,
         replay: true,
@@ -191,6 +223,7 @@ export async function getReservation(id: string): Promise<ReservationResponse | 
     ...(status === "paid" && doc.code ? { code: doc.code } : {}),
     ...pointsFields(doc, event),
     pointsEarned: status === "paid" ? (doc.pointsEarned ?? 0) : null,
+    fromWaitlist: typeof doc.waitlistId === "string",
     event,
   };
 }

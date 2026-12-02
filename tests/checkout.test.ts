@@ -138,9 +138,9 @@ describe("POST /api/reservations/:id/checkout", () => {
   it("opis: „Wagon 2, miejsce 14 · <dzień>, odjazd <godzina>” dla kursu IC 1500", () => {
     const event: TrainEvent = {
       ...FUTURE_EVENT,
-      _id: "ic-1500-2026-12-04",
+      _id: "ic-1500-2027-06-04",
       title: "IC 1500 Warszawa Centralna → Kraków Główny",
-      startsAt: "2026-12-04T07:15:00.000Z",
+      startsAt: "2027-06-04T06:15:00.000Z",
     };
     const reservation = {
       _id: new ObjectId(),
@@ -158,7 +158,7 @@ describe("POST /api/reservations/:id/checkout", () => {
     const params = buildSessionParams(reservation, event, APP_URL);
     expect(params.line_items?.[0].price_data?.product_data).toEqual({
       name: "IC 1500 Warszawa Centralna → Kraków Główny",
-      description: "Wagon 2, miejsce 14 · pt., 4 grudnia 2026, odjazd 08:15",
+      description: "Wagon 2, miejsce 14 · pt., 4 czerwca 2027, odjazd 08:15",
     });
     // Deterministyczne: te same dane → te same parametry, bez expires_at (ten sam idempotency key).
     expect(buildSessionParams(reservation, event, APP_URL)).toEqual(params);

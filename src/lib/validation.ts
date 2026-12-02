@@ -1,5 +1,5 @@
 // Walidacja wejścia z sieci — CONTRACT.md §3, §7 (Z6, Z7). Czyste funkcje, bez bazy.
-import { TICKET_CODE_REGEX, type CreateReservationBody } from "@/lib/types";
+import { TICKET_CODE_REGEX, type CreateReservationBody, type JoinWaitlistBody } from "@/lib/types";
 
 export type Validation<T> = { ok: true; value: T } | { ok: false; message: string };
 
@@ -102,42 +102,84 @@ export function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
 }
 
-/**
- * Body POST /api/reservations. Każde pole musi być stringiem (typeof — blokuje {"$ne": null}),
- * po trim niepuste i w limicie długości. Zwraca tylko 4 znane pola — reszta jest ignorowana.
- * E-mail wraca małymi literami: tak go zapisujemy i tak porównujemy powtórzone żądania (D6).
- */
-export function validateReservationBody(body: unknown): Validation<CreateReservationBody> {
+/** Obiekt JSON (nie tablica, nie null) — inaczej komunikat z listą oczekiwanych pól. */
+function asRecord(body: unknown, expected: string): Validation<Record<string, unknown>> {
   if (typeof body !== "object" || body === null || Array.isArray(body)) {
-    return { ok: false, message: "Oczekiwano obiektu JSON z polami eventId, seatId, customerName, email." };
+    return { ok: false, message: `Oczekiwano obiektu JSON z polami ${expected}.` };
   }
-  const record = body as Record<string, unknown>;
-  const value = {} as CreateReservationBody;
+  return { ok: true, value: body as Record<string, unknown> };
+}
 
-  for (const field of FIELDS) {
-    const raw = Object.hasOwn(record, field) ? record[field] : undefined;
-    const label = FIELD_LABELS[field];
-    if (typeof raw !== "string") {
-      return { ok: false, message: `Pole ${label} jest wymagane i musi być tekstem.` };
-    }
-    const trimmed = raw.trim();
-    if (trimmed === "") {
-      return { ok: false, message: `Pole ${label} nie może być puste.` };
-    }
-    if (trimmed.length > FIELD_LIMITS[field]) {
-      return { ok: false, message: `Pole ${label} może mieć najwyżej ${FIELD_LIMITS[field]} znaków.` };
-    }
-    value[field] = trimmed;
+/**
+ * Jedno pole tekstowe: musi być stringiem (typeof — blokuje {"$ne": null}), po trim niepuste
+ * i w limicie długości. Zwraca wartość po trim.
+ */
+function readTextField(record: Record<string, unknown>, field: Field): Validation<string> {
+  const raw = Object.hasOwn(record, field) ? record[field] : undefined;
+  const label = FIELD_LABELS[field];
+  if (typeof raw !== "string") {
+    return { ok: false, message: `Pole ${label} jest wymagane i musi być tekstem.` };
   }
+  const trimmed = raw.trim();
+  if (trimmed === "") {
+    return { ok: false, message: `Pole ${label} nie może być puste.` };
+  }
+  if (trimmed.length > FIELD_LIMITS[field]) {
+    return { ok: false, message: `Pole ${label} może mieć najwyżej ${FIELD_LIMITS[field]} znaków.` };
+  }
+  return { ok: true, value: trimmed };
+}
 
+/**
+ * Wspólne zasady osoby w rezerwacji i na liście oczekujących ([E4] D23): imię bez znaków sterujących,
+ * e-mail z regexu, po normalizacji D13. Wejście już po readTextField (stringi po trim, w limicie).
+ */
+function checkPerson<T extends JoinWaitlistBody>(value: T): Validation<T> {
   if (CONTROL_CHARS.test(value.customerName)) {
     return { ok: false, message: "Imię i nazwisko zawiera niedozwolone znaki." };
   }
   if (!EMAIL_REGEX.test(value.email)) {
     return { ok: false, message: "Nieprawidłowy adres e-mail." };
   }
-  value.email = normalizeEmail(value.email);
+  return { ok: true, value: { ...value, email: normalizeEmail(value.email) } };
+}
+
+/** Czyta podane pola po kolei — pierwszy błąd wygrywa. Zwraca tylko te pola, reszta body jest ignorowana. */
+function readTextFields<K extends Field>(record: Record<string, unknown>, fields: readonly K[]): Validation<Record<K, string>> {
+  const value = {} as Record<K, string>;
+  for (const field of fields) {
+    const result = readTextField(record, field);
+    if (!result.ok) return result;
+    value[field] = result.value;
+  }
   return { ok: true, value };
+}
+
+/**
+ * Body POST /api/reservations. Każde pole musi być stringiem, po trim niepuste i w limicie długości.
+ * Zwraca tylko 4 znane pola — reszta jest ignorowana. E-mail wraca małymi literami: tak go
+ * zapisujemy i tak porównujemy powtórzone żądania (D6).
+ */
+export function validateReservationBody(body: unknown): Validation<CreateReservationBody> {
+  const record = asRecord(body, "eventId, seatId, customerName, email");
+  if (!record.ok) return record;
+  const fields = readTextFields(record.value, FIELDS);
+  if (!fields.ok) return fields;
+  return checkPerson(fields.value);
+}
+
+const WAITLIST_FIELDS = ["customerName", "email"] as const satisfies readonly Field[];
+
+/**
+ * [E4] Body POST /api/events/:id/waitlist: te same zasady i komunikaty co rezerwacja (§3 „Zapis”, krok 2),
+ * e-mail po normalizacji D13 — to klucz zapisu na kursie (Z60).
+ */
+export function validateWaitlistBody(body: unknown): Validation<JoinWaitlistBody> {
+  const record = asRecord(body, "customerName, email");
+  if (!record.ok) return record;
+  const fields = readTextFields(record.value, WAITLIST_FIELDS);
+  if (!fields.ok) return fields;
+  return checkPerson(fields.value);
 }
 
 /**
