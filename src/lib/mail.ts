@@ -1,12 +1,12 @@
 // Mail z biletem przez Resend (karta C) — CONTRACT.md §0a D19, D21, §3 „Mail z biletem”, Z46–Z48. Właściciel: Mateusz.
 // Wysyłka raz na rezerwację: atomowe zajęcie ticketEmail + Idempotency-Key w Resend. Błąd maila nigdy nie psuje biletu.
 import { ObjectId, type Collection } from "mongodb";
-import { getDb, RESERVATIONS_COLLECTION } from "@/lib/db";
+import { getDb, RESERVATIONS_COLLECTION, WAITLIST_COLLECTION } from "@/lib/db";
 import { getEvent } from "@/lib/events";
 import { formatDate, formatPrice, formatTime } from "@/lib/format";
 import { formatPoints } from "@/lib/points";
 import { seatLabel } from "@/lib/seats";
-import type { Reservation, TrainEvent } from "@/lib/types";
+import { WAITLIST_ID_REGEX, type Reservation, type TrainEvent, type WaitlistEntry } from "@/lib/types";
 
 export type MailProvider = "resend" | "log";
 
@@ -293,4 +293,59 @@ export async function retryTicketEmails(): Promise<number> {
     if (after?.ticketEmail?.status === "sent") sent++;
   }
   return sent;
+}
+
+// --- [E4] Mail z ofertą z listy oczekujących (karta C, D29) ---
+
+// STUB — implementuje Mateusz (prompt M2): Resend, ponowienia, escape HTML, unmatched w resend_events.
+// Zaślepka zawsze działa jak provider "log": jedna wysyłka na zapis (atomowe zajęcie offerEmail), treść w konsoli.
+
+/** Treść maila z ofertą — w zaślepce tylko temat i tekst (bez HTML). */
+function buildOfferEmailStub(entry: WaitlistEntry, event: TrainEvent, baseUrl: string | null) {
+  const until = formatTime(entry.offerExpiresAt ?? new Date());
+  const link = baseUrl ? `${baseUrl}/reservations/${entry.reservationId}` : `/reservations/${entry.reservationId}`;
+  const subject = `Zwolniło się miejsce — ${event.trainNumber} ${event.from} → ${event.to}, zapłać do ${until}`;
+  const text = [
+    `Zwolniło się miejsce w pociągu ${event.trainNumber} ${event.from} → ${event.to}.`,
+    `Odjazd: ${formatDate(event.startsAt)}, ${formatTime(event.startsAt)}`,
+    `Miejsce: ${seatLabel(entry.seatId ?? "")}`,
+    `Cena: ${formatPrice(event.price)}`,
+    `Miejsce czeka na Ciebie do ${until}.`,
+    `Zapłać tutaj: ${link}`,
+    "Możesz zapłacić częściowo punktami.",
+  ].join("\n");
+  return { subject, text };
+}
+
+/** Mail z ofertą dla zapisu offered z ważną ofertą — raz (Z68). Nigdy nie rzuca. */
+export async function sendOfferEmail(waitlistId: string): Promise<void> {
+  try {
+    if (typeof waitlistId !== "string" || !WAITLIST_ID_REGEX.test(waitlistId)) return;
+    const waitlist = (await getDb()).collection<WaitlistEntry>(WAITLIST_COLLECTION);
+    const now = new Date();
+    const entry = await waitlist.findOneAndUpdate(
+      { _id: waitlistId, status: "offered", offerExpiresAt: { $gt: now }, offerEmail: { $exists: false } },
+      { $set: { offerEmail: { status: "sending", attempts: 1, at: now } } },
+      { returnDocument: "after" },
+    );
+    if (!entry) return;
+    const event = await getEvent(entry.eventId);
+    if (!event) {
+      await waitlist.updateOne({ _id: waitlistId }, { $set: { "offerEmail.status": "failed", "offerEmail.lastError": "Brak kursu" } });
+      return;
+    }
+    const { subject, text } = buildOfferEmailStub(entry, event, ticketBaseUrl());
+    console.log(`[mail] (log) oferta do ${entry.email}: ${subject}\n${text}`);
+    await waitlist.updateOne(
+      { _id: waitlistId },
+      { $set: { "offerEmail.status": "sent", "offerEmail.resendId": "log", "offerEmail.at": new Date() } },
+    );
+  } catch (err) {
+    console.error(`[mail] Nie udało się wysłać oferty ${waitlistId}:`, err);
+  }
+}
+
+/** Zaległe maile z ofertą (zegar co minutę). STUB — zaślepka nic nie ponawia. Zwraca liczbę wysłanych. */
+export async function retryOfferEmails(): Promise<number> {
+  return 0;
 }
