@@ -1,12 +1,21 @@
-// Mail z biletem przez Resend (karta C) — CONTRACT.md §0a D19, D21, §3 „Mail z biletem”, Z46–Z48. Właściciel: Mateusz.
-// Wysyłka raz na rezerwację: atomowe zajęcie ticketEmail + Idempotency-Key w Resend. Błąd maila nigdy nie psuje biletu.
+// Maile przez Resend (karta C) — CONTRACT.md §0a D19, D21, §3 „Mail z biletem”, Z46–Z48;
+// [E4] §0b D25, D29, §3 „Mail z ofertą”, Z65, Z67, Z68, Z73, Z74. Właściciel: Mateusz.
+// Wysyłka raz: atomowe zajęcie ticketEmail / offerEmail + Idempotency-Key w Resend. Błąd maila nigdy nie psuje
+// biletu; mail z ofertą, który nie dojdzie, oddaje miejsce następnej osobie (markOfferUndeliverable).
 import { ObjectId, type Collection } from "mongodb";
-import { getDb, RESERVATIONS_COLLECTION, WAITLIST_COLLECTION } from "@/lib/db";
+import { getDb, RESEND_EVENTS_COLLECTION, RESERVATIONS_COLLECTION, WAITLIST_COLLECTION } from "@/lib/db";
 import { getEvent } from "@/lib/events";
 import { formatDate, formatPrice, formatTime } from "@/lib/format";
+import { markOfferUndeliverable } from "@/lib/offers";
 import { formatPoints } from "@/lib/points";
 import { seatLabel } from "@/lib/seats";
-import { WAITLIST_ID_REGEX, type Reservation, type TrainEvent, type WaitlistEntry } from "@/lib/types";
+import {
+  WAITLIST_ID_REGEX,
+  type Reservation,
+  type ResendEventLog,
+  type TrainEvent,
+  type WaitlistEntry,
+} from "@/lib/types";
 
 export type MailProvider = "resend" | "log";
 
@@ -22,6 +31,12 @@ const STALE_SENDING_MS = 2 * 60_000;
 
 /** Ile zaległych maili na jeden przebieg crona. */
 const RETRY_BATCH = 20;
+
+/** [E4] Oferta bez offerEmail dłużej niż tyle od updatedAt = runAfterResponse nie ruszył, wysyła zegar. */
+const OFFER_EMAIL_PICKUP_MS = 30_000;
+
+/** [E4] Provider log działa tylko lokalnie (D21) — bez APP_URL link w konsoli prowadzi na localhost. */
+const LOCAL_BASE_URL = "http://localhost:3000";
 
 /** log tylko poza produkcją Vercela (D21); domyślnie log lokalnie, resend na produkcji. */
 export function mailProvider(): MailProvider {
@@ -42,11 +57,16 @@ export function ticketEmailIdempotencyKey(reservationId: string): string {
   return `ticket-${reservationId}`;
 }
 
+/** [E4] Klucz idempotencji maila z ofertą — jeden mail na rezerwację oferty (Z68). */
+export function offerEmailIdempotencyKey(reservationId: string): string {
+  return `offer-${reservationId}`;
+}
+
 /**
  * Adres aplikacji do linku w mailu — z APP_URL, nigdy z nagłówka Host (D10). Celowo nie z checkout.ts:
  * checkout → reservations → payments → mail zrobiłoby cykl importów.
  */
-function ticketBaseUrl(): string | null {
+function appBaseUrl(): string | null {
   const raw = process.env.APP_URL?.trim().replace(/\/+$/, "");
   if (!raw) return null;
   try {
@@ -145,16 +165,24 @@ export function buildTicketEmail(doc: TicketEmailData, event: TrainEvent, baseUr
   return { subject, html, text };
 }
 
-// --- Wysyłka ---
+// --- Wysyłka (wspólna dla biletu i oferty) ---
 
 type SendOutcome =
   | { status: "sent"; resendId: string }
-  | { status: "retry" | "failed"; error: string };
+  /** config: brak klucza — awaria po naszej stronie, nie adresu (bez markOfferUndeliverable). */
+  | { status: "retry" | "failed"; error: string; config?: boolean };
 
-/** Odpowiedź Resend → wynik (CONTRACT.md §3): 2xx sent, 409 idempotencji = już wysłany, 429/5xx retry, inne 4xx failed. */
-async function sendViaResend(reservationId: string, to: string, content: TicketEmailContent): Promise<SendOutcome> {
+export type ResendTag = { name: string; value: string };
+
+type ResendMessage = { to: string; content: TicketEmailContent; idempotencyKey: string; tags?: ResendTag[] };
+
+/**
+ * Jedno wywołanie POST /emails i klasyfikacja odpowiedzi (CONTRACT.md §3): 2xx sent, 409 idempotencji = już
+ * wysłany, 429 / 5xx / sieć retry, inne 4xx failed. Timeout 10 s. Treść błędu Resend tylko w lastError i logu.
+ */
+async function sendViaResend(message: ResendMessage): Promise<SendOutcome> {
   const apiKey = process.env.RESEND_API_KEY?.trim();
-  if (!apiKey) return { status: "failed", error: "Brak RESEND_API_KEY" };
+  if (!apiKey) return { status: "failed", error: "Brak RESEND_API_KEY", config: true };
 
   let res: Response;
   try {
@@ -163,14 +191,15 @@ async function sendViaResend(reservationId: string, to: string, content: TicketE
       headers: {
         Authorization: `Bearer ${apiKey}`,
         "Content-Type": "application/json",
-        "Idempotency-Key": ticketEmailIdempotencyKey(reservationId),
+        "Idempotency-Key": message.idempotencyKey,
       },
       body: JSON.stringify({
         from: process.env.MAIL_FROM?.trim() || DEFAULT_FROM,
-        to: [to],
-        subject: content.subject,
-        html: content.html,
-        text: content.text,
+        to: [message.to],
+        subject: message.content.subject,
+        html: message.content.html,
+        text: message.content.text,
+        ...(message.tags ? { tags: message.tags } : {}),
       }),
       signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
     });
@@ -234,14 +263,18 @@ export async function sendTicketEmail(reservationId: string): Promise<void> {
       );
       return;
     }
-    const content = buildTicketEmail(doc, event, ticketBaseUrl());
+    const content = buildTicketEmail(doc, event, appBaseUrl());
 
     let outcome: SendOutcome;
     if (mailProvider() === "log") {
       console.log(`[mail] (log) do ${doc.email}: ${content.subject}\n${content.text}`);
       outcome = { status: "sent", resendId: "log" };
     } else {
-      outcome = await sendViaResend(reservationId, doc.email, content);
+      outcome = await sendViaResend({
+        to: doc.email,
+        content,
+        idempotencyKey: ticketEmailIdempotencyKey(reservationId),
+      });
     }
 
     if (outcome.status === "sent") {
@@ -297,55 +330,231 @@ export async function retryTicketEmails(): Promise<number> {
 
 // --- [E4] Mail z ofertą z listy oczekujących (karta C, D29) ---
 
-// STUB — implementuje Mateusz (prompt M2): Resend, ponowienia, escape HTML, unmatched w resend_events.
-// Zaślepka zawsze działa jak provider "log": jedna wysyłka na zapis (atomowe zajęcie offerEmail), treść w konsoli.
+type OfferEmailData = Pick<WaitlistEntry, "customerName" | "seatId" | "reservationId" | "offerExpiresAt">;
 
-/** Treść maila z ofertą — w zaślepce tylko temat i tekst (bez HTML). */
-function buildOfferEmailStub(entry: WaitlistEntry, event: TrainEvent, baseUrl: string | null) {
+/**
+ * Temat, HTML i tekst maila z ofertą (§3 „Mail z ofertą”). Dane klienta przez escape (Z74), link tylko z
+ * baseUrl (APP_URL), bez obrazków. Godziny w Europe/Warsaw.
+ */
+export function buildOfferEmail(entry: OfferEmailData, event: TrainEvent, baseUrl: string): TicketEmailContent {
   const until = formatTime(entry.offerExpiresAt ?? new Date());
-  const link = baseUrl ? `${baseUrl}/reservations/${entry.reservationId}` : `/reservations/${entry.reservationId}`;
-  const subject = `Zwolniło się miejsce — ${event.trainNumber} ${event.from} → ${event.to}, zapłać do ${until}`;
+  const payUrl = `${baseUrl}/reservations/${encodeURIComponent(entry.reservationId ?? "")}`;
+  const route = `${event.trainNumber} ${event.from} → ${event.to}`;
+
+  const rows: [string, string][] = [
+    ["Pociąg", route],
+    ["Odjazd", `${formatDate(event.startsAt)}, ${formatTime(event.startsAt)}`],
+    ["Miejsce", seatLabel(entry.seatId ?? "")],
+    ["Cena", formatPrice(event.price)],
+  ];
+
+  const subject = `Zwolniło się miejsce — ${route}, zapłać do ${until}`;
+
   const text = [
-    `Zwolniło się miejsce w pociągu ${event.trainNumber} ${event.from} → ${event.to}.`,
-    `Odjazd: ${formatDate(event.startsAt)}, ${formatTime(event.startsAt)}`,
-    `Miejsce: ${seatLabel(entry.seatId ?? "")}`,
-    `Cena: ${formatPrice(event.price)}`,
+    `Dzień dobry, ${entry.customerName}!`,
+    "",
+    "Zwolniło się miejsce, na które czekasz na liście oczekujących.",
+    "",
+    ...rows.map(([label, value]) => `${label}: ${value}`),
+    "",
     `Miejsce czeka na Ciebie do ${until}.`,
-    `Zapłać tutaj: ${link}`,
+    `Zapłać tutaj: ${payUrl}`,
+    "",
     "Możesz zapłacić częściowo punktami.",
+    "Jeśli nie zapłacisz do tej godziny, miejsce dostanie następna osoba z kolejki.",
   ].join("\n");
-  return { subject, text };
+
+  const tableRows = rows
+    .map(
+      ([label, value]) =>
+        `<tr><td style="padding:4px 12px 4px 0;color:#525252">${escapeHtml(label)}</td>` +
+        `<td style="padding:4px 0;font-weight:600;color:#171717">${escapeHtml(value)}</td></tr>`,
+    )
+    .join("");
+
+  const html = `<!doctype html>
+<html lang="pl">
+<body style="margin:0;padding:24px;background:#f5f5f5;font-family:Arial,Helvetica,sans-serif">
+  <div style="max-width:520px;margin:0 auto;background:#ffffff;border-radius:12px;overflow:hidden;border:1px solid #e5e5e5">
+    <div style="background:#047857;color:#ffffff;padding:16px 20px;font-size:18px;font-weight:700">Konduktor · zwolniło się miejsce</div>
+    <div style="padding:20px">
+      <p style="margin:0 0 12px;color:#171717">Dzień dobry, ${escapeHtml(entry.customerName)}!</p>
+      <p style="margin:0 0 16px;color:#171717">Zwolniło się miejsce, na które czekasz na liście oczekujących.</p>
+      <table style="border-collapse:collapse;font-size:14px">${tableRows}</table>
+      <p style="margin:20px 0 0;font-size:16px;color:#171717">Miejsce czeka na Ciebie do <strong>${escapeHtml(until)}</strong>.</p>
+      <p style="margin:16px 0 0"><a href="${escapeHtml(payUrl)}" style="display:inline-block;background:#047857;color:#ffffff;padding:12px 18px;border-radius:8px;text-decoration:none;font-weight:600">Przejdź do płatności</a></p>
+      <p style="margin:16px 0 0;color:#525252;font-size:14px">Możesz zapłacić częściowo punktami.</p>
+      <p style="margin:8px 0 0;color:#737373;font-size:12px">Jeśli nie zapłacisz do tej godziny, miejsce dostanie następna osoba z kolejki.</p>
+    </div>
+  </div>
+</body>
+</html>`;
+
+  return { subject, html, text };
 }
 
-/** Mail z ofertą dla zapisu offered z ważną ofertą — raz (Z68). Nigdy nie rzuca. */
+async function waitlistCollection(): Promise<Collection<WaitlistEntry>> {
+  return (await getDb()).collection<WaitlistEntry>(WAITLIST_COLLECTION);
+}
+
+/**
+ * Atomowe zajęcie maila z ofertą (Z68): tylko offered z ważną ofertą, offerEmail brak / retry / przerwane
+ * sending (> 2 min), najwyżej MAX_EMAIL_ATTEMPTS prób. Wygrywa jeden — tylko on woła Resend.
+ */
+async function claimOfferEmail(waitlist: Collection<WaitlistEntry>, waitlistId: string): Promise<WaitlistEntry | null> {
+  const now = new Date();
+  return waitlist.findOneAndUpdate(
+    {
+      _id: waitlistId,
+      status: "offered",
+      offerExpiresAt: { $gt: now },
+      $or: [
+        { offerEmail: { $exists: false } },
+        { "offerEmail.status": "retry", "offerEmail.attempts": { $lt: MAX_EMAIL_ATTEMPTS } },
+        {
+          "offerEmail.status": "sending",
+          "offerEmail.at": { $lt: new Date(now.getTime() - STALE_SENDING_MS) },
+          "offerEmail.attempts": { $lt: MAX_EMAIL_ATTEMPTS },
+        },
+      ],
+    },
+    { $set: { "offerEmail.status": "sending", "offerEmail.at": now }, $inc: { "offerEmail.attempts": 1 } },
+    { returnDocument: "after" },
+  );
+}
+
+/** Koniec próby: status maila (tylko jeśli nikt — np. webhook — nie zmienił go w międzyczasie). */
+async function finishOfferEmail(
+  waitlist: Collection<WaitlistEntry>,
+  waitlistId: string,
+  set: Record<string, unknown>,
+): Promise<boolean> {
+  const result = await waitlist.updateOne(
+    { _id: waitlistId, "offerEmail.status": "sending" },
+    { $set: { ...set, "offerEmail.at": new Date() } },
+  );
+  return result.modifiedCount === 1;
+}
+
+/**
+ * Odbicie szybsze niż nasz zapis resendId (Z67): webhook zapisał je jako unmatched — stosujemy je teraz.
+ */
+async function applyEarlyBounce(waitlist: Collection<WaitlistEntry>, waitlistId: string, resendId: string): Promise<void> {
+  const events = (await getDb()).collection<ResendEventLog>(RESEND_EVENTS_COLLECTION);
+  const early = await events.findOne({ emailId: resendId, outcome: "unmatched" });
+  if (!early) return;
+  console.error(`[mail] Oferta ${waitlistId}: odbicie (${early.type}) przyszło przed zapisem resendId → niedoręczona.`);
+  await waitlist.updateOne({ _id: waitlistId }, { $set: { "offerEmail.status": "bounced", "offerEmail.at": new Date() } });
+  await events.updateOne({ _id: early._id }, { $set: { outcome: "offer_undeliverable" } });
+  await markOfferUndeliverable(waitlistId, "bounced");
+}
+
+/**
+ * Mail z ofertą dla zapisu offered z ważną ofertą — raz (Z68). Nigdy nie rzuca.
+ * Wynik: sent; 429 / 5xx / sieć → retry (po MAX_EMAIL_ATTEMPTS → failed + markOfferUndeliverable);
+ * inne 4xx → failed + markOfferUndeliverable; brak klucza albo APP_URL → failed bez markOfferUndeliverable
+ * (awaria konfiguracji, nie adresu — oferta czeka jak zwykła rezerwacja).
+ */
 export async function sendOfferEmail(waitlistId: string): Promise<void> {
   try {
     if (typeof waitlistId !== "string" || !WAITLIST_ID_REGEX.test(waitlistId)) return;
-    const waitlist = (await getDb()).collection<WaitlistEntry>(WAITLIST_COLLECTION);
-    const now = new Date();
-    const entry = await waitlist.findOneAndUpdate(
-      { _id: waitlistId, status: "offered", offerExpiresAt: { $gt: now }, offerEmail: { $exists: false } },
-      { $set: { offerEmail: { status: "sending", attempts: 1, at: now } } },
-      { returnDocument: "after" },
-    );
+    const waitlist = await waitlistCollection();
+    const entry = await claimOfferEmail(waitlist, waitlistId);
     if (!entry) return;
+    const attempts = entry.offerEmail?.attempts ?? 1;
+
     const event = await getEvent(entry.eventId);
     if (!event) {
-      await waitlist.updateOne({ _id: waitlistId }, { $set: { "offerEmail.status": "failed", "offerEmail.lastError": "Brak kursu" } });
+      console.error(`[mail] Oferta ${waitlistId}: brak kursu ${entry.eventId}.`);
+      await finishOfferEmail(waitlist, waitlistId, { "offerEmail.status": "failed", "offerEmail.lastError": "Brak kursu" });
       return;
     }
-    const { subject, text } = buildOfferEmailStub(entry, event, ticketBaseUrl());
-    console.log(`[mail] (log) oferta do ${entry.email}: ${subject}\n${text}`);
-    await waitlist.updateOne(
-      { _id: waitlistId },
-      { $set: { "offerEmail.status": "sent", "offerEmail.resendId": "log", "offerEmail.at": new Date() } },
-    );
+
+    const provider = mailProvider();
+    const baseUrl = appBaseUrl() ?? (provider === "log" ? LOCAL_BASE_URL : null);
+    if (!baseUrl) {
+      // Mail z ofertą bez linku do zapłaty jest bezużyteczny — nie wysyłamy.
+      console.error(`[mail] Oferta ${waitlistId}: brak APP_URL — mail nie wysłany.`);
+      await finishOfferEmail(waitlist, waitlistId, { "offerEmail.status": "failed", "offerEmail.lastError": "Brak APP_URL" });
+      return;
+    }
+    const content = buildOfferEmail(entry, event, baseUrl);
+
+    let outcome: SendOutcome;
+    if (provider === "log") {
+      console.log(`[mail] (log) oferta do ${entry.email}: ${content.subject}\n${content.text}`);
+      outcome = { status: "sent", resendId: "log" };
+    } else {
+      outcome = await sendViaResend({
+        to: entry.email,
+        content,
+        idempotencyKey: offerEmailIdempotencyKey(entry.reservationId ?? waitlistId),
+        tags: [
+          { name: "kind", value: "offer" },
+          { name: "waitlist_id", value: waitlistId },
+        ],
+      });
+    }
+
+    if (outcome.status === "sent") {
+      const set: Record<string, unknown> = { "offerEmail.status": "sent" };
+      if (outcome.resendId) set["offerEmail.resendId"] = outcome.resendId;
+      if (await finishOfferEmail(waitlist, waitlistId, set)) {
+        if (outcome.resendId && outcome.resendId !== "log") await applyEarlyBounce(waitlist, waitlistId, outcome.resendId);
+      }
+      return;
+    }
+
+    if (outcome.config) {
+      console.error(`[mail] Oferta ${waitlistId}: ${outcome.error} — mail nie wysłany (konfiguracja).`);
+      await finishOfferEmail(waitlist, waitlistId, { "offerEmail.status": "failed", "offerEmail.lastError": outcome.error });
+      return;
+    }
+    const status = outcome.status === "retry" && attempts < MAX_EMAIL_ATTEMPTS ? "retry" : "failed";
+    console.error(`[mail] Oferta ${waitlistId}: ${outcome.error} → ${status} (próba ${attempts}).`);
+    const finished = await finishOfferEmail(waitlist, waitlistId, {
+      "offerEmail.status": status,
+      "offerEmail.lastError": outcome.error,
+    });
+    // Mail nie dojdzie (Z65): miejsce od razu dla następnej osoby (D29).
+    if (finished && status === "failed") await markOfferUndeliverable(waitlistId, "failed");
   } catch (err) {
     console.error(`[mail] Nie udało się wysłać oferty ${waitlistId}:`, err);
   }
 }
 
-/** Zaległe maile z ofertą (zegar co minutę). STUB — zaślepka nic nie ponawia. Zwraca liczbę wysłanych. */
+/**
+ * Zaległe maile z ofertą (zegar co minutę, §3): offered z ważną ofertą i offerEmail retry, bez offerEmail
+ * dłużej niż 30 s od updatedAt albo przerwane sending (> 2 min). Najwyżej RETRY_BATCH. Zwraca liczbę wysłanych.
+ */
 export async function retryOfferEmails(): Promise<number> {
-  return 0;
+  const waitlist = await waitlistCollection();
+  const now = Date.now();
+  const pending = await waitlist
+    .find(
+      {
+        status: "offered",
+        offerExpiresAt: { $gt: new Date(now) },
+        $or: [
+          { "offerEmail.status": "retry", "offerEmail.attempts": { $lt: MAX_EMAIL_ATTEMPTS } },
+          { offerEmail: { $exists: false }, updatedAt: { $lt: new Date(now - OFFER_EMAIL_PICKUP_MS) } },
+          {
+            "offerEmail.status": "sending",
+            "offerEmail.at": { $lt: new Date(now - STALE_SENDING_MS) },
+            "offerEmail.attempts": { $lt: MAX_EMAIL_ATTEMPTS },
+          },
+        ],
+      },
+      { projection: { _id: 1 } },
+    )
+    .limit(RETRY_BATCH)
+    .toArray();
+
+  let sent = 0;
+  for (const { _id } of pending) {
+    await sendOfferEmail(_id);
+    const after = await waitlist.findOne({ _id }, { projection: { offerEmail: 1 } });
+    if (after?.offerEmail?.status === "sent") sent++;
+  }
+  return sent;
 }
