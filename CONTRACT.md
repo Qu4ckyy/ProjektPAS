@@ -1,13 +1,31 @@
-# CONTRACT.md — Pociąg „Konduktor” (PAS S01, Etap III)
+# CONTRACT.md — Pociąg „Konduktor” (PAS S01, Etap IV)
 
 Kontrakt wewnętrzny zespołu. Źródło prawdy dla wszystkich kart.
 Zmiana tylko za zgodą lidera (Mateusz). Jeśli Twój agent uważa, że trzeba coś tu zmienić — zatrzymuje się i pisze, co i dlaczego.
 
+**Etap IV w jednym zdaniu:** lista oczekujących — na wyprzedanym kursie klient zapisuje się e-mailem i widzi swoje miejsce w kolejce; gdy miejsce się zwolni, pierwsza osoba dostaje je jako zwykłą rezerwację (15 min, w trybie testowym 2 min) i mail z linkiem do zapłaty (z punktami albo bez); gdy nie zapłaci albo mail do niej nie dojdzie, miejsce dostaje następna osoba. Klient może się wypisać w każdej chwili. Wszystko z Etapów I–III działa dalej.
+
 **Etap III w jednym zdaniu:** program lojalnościowy — klient zbiera punkty w Voucherify (1000 na start, 10 pkt za każdy pełny złoty zapłacony kartą), może nimi zapłacić do połowy ceny biletu (1 pkt = 1 grosz), a po zakupie dostaje mail z biletem przez Resend. Wszystko z Etapów I i II działa dalej, a kryteria obu etapów obowiązują do końca projektu.
 
-Zmiany względem Etapu I są oznaczone **[E2]**, względem Etapu II — **[E3]**.
+Zmiany względem Etapu I są oznaczone **[E2]**, względem Etapu II — **[E3]**, względem Etapu III — **[E4]**.
 
 ---
+
+## §0b. [E4] Decyzje lidera (Etap IV)
+
+| # | Decyzja |
+|---|---|
+| D23 | **Kolejka jest osobna dla każdego kursu, a osoba to e-mail po normalizacji (D13).** Zapisać się można tylko na kurs wyprzedany (`soldOut`), który jeszcze nie odjechał. Jeden aktywny zapis (`waiting` albo `offered`) na e-mail i kurs: powtórzony zapis → `200` z tym samym `waitlistId` i aktualną pozycją (jak D6). Najwyżej **200 aktywnych zapisów na kurs** (`409 WAITLIST_FULL`). |
+| D24 | **`soldOut` = każde miejsce kursu jest w `takenSeats` albo ktoś czeka w kolejce (`waiting`).** Wolne miejsce, na które czeka kolejka, należy do kolejki, a nie do pierwszego, kto kliknie (D28). Bez kolejki zwolnione miejsce wraca do puli jak w Etapie I. |
+| D25 | **Oferta to zwykła rezerwacja z Etapu I** (`held`, TTL z `RESERVATION_TTL_SECONDS` — 15 min, na testach 2 min — najpóźniej do odjazdu) z dodatkowym polem `waitlistId`. Płatność, punkty (E3), zwroty pieniędzy i punktów, mail z biletem — bez zmian. Link w mailu prowadzi na `APP_URL/reservations/<reservationId>` (licznik, pole punktów, „Zapłać”). `offerExpiresAt` = `expiresAt` tej rezerwacji. |
+| D26 | **Kolejkę przesuwa jedna funkcja `processWaitlist(eventId)` (karta B) pod blokadą kursu** (`waitlist_state.lockUntil`, 15 s). Woła ją: odczyt kursu (`GET /api/events/:id`), zapis na listę, odczyt i wypisanie z listy, `POST /api/reservations` na kurs z kolejką, webhook Resend, **zegar co minutę** (cron-job.org → `GET /api/cron/waitlist`) i dzienny Vercel Cron. Kto nie dostał blokady, nie czeka — oddaje stan, jaki jest. Gdy zegar padnie, kolejka dalej rusza przy każdym odczycie. |
+| D27 | Miejsce po wygasłej rezerwacji trafia do kolejki dopiero **10 s po `expiresAt`** — to okno D8, w którym płatność poprzedniego klienta jeszcze się liczy. |
+| D28 | **Gdy na kurs ktoś czeka, zwykły klient nie zajmie wolnego miejsca:** `POST /api/reservations` najpierw woła `processWaitlist`, a jeśli na kurs nadal ktoś czeka → `409 SEAT_TAKEN` „Na ten kurs czeka kolejka — zapisz się na listę oczekujących.” Powtórzenie rezerwacji, którą ta osoba już ma (D6, np. właściciel oferty), działa jak dotąd. |
+| D29 | **B → C (ktoś dostał miejsce):** zapis w stanie `offered` bez pola `offerEmail` = mail do wysłania. B po utworzeniu oferty woła `sendOfferEmail(waitlistId)` przez `runAfterResponse`, a zaległe wysyła zegar (`retryOfferEmails`). **C → B (mail nie doszedł):** gdy Resend odrzuci mail (`4xx`), po 5 nieudanych próbach albo po webhooku `email.bounced` C woła `markOfferUndeliverable(waitlistId, reason)`. B atomowo kończy ofertę (`missed`), zamyka rezerwację, o ile nie jest opłacona, i od razu daje miejsce następnej osobie. |
+| D30 | **Wypisanie (`DELETE`) działa w każdej chwili przed zakupem:** `waiting` → `left`; `offered` → `left` i atomowe zamknięcie rezerwacji oferty (jak wygaśnięcie: spóźniona płatność → zwrot D8, pobrane punkty wracają D17), a miejsce dostaje następna osoba. Po zakupie (`done`) → `409 ALREADY_PAID`. `left` i `missed` → `200` bez zmian. |
+| D31 | **Webhook Resend** (`POST /api/webhooks/resend`) jest podpisany przez Svix: nagłówki `svix-id`, `svix-timestamp`, `svix-signature`, sekret `RESEND_WEBHOOK_SECRET` (`whsec_…`). Podpis sprawdzamy sami (`node:crypto`, bez paczki `svix`), znacznik czasu najwyżej ±5 min od teraz. Obsługujemy `email.bounced` i `email.failed`; inne typy → `200` i ignorujemy. |
+| D32 | **Kursy przenosimy na czerwiec 2027.** Dotychczasowe odjeżdżają 4–5 grudnia 2026, a potem każda rezerwacja dostaje `409 EVENT_DEPARTED`. Nowe `_id` (`ic-1500-2027-06-04`, `eip-5300-2027-06-04`, `tlk-3820-2027-06-05`), te same pociągi, godziny w Warszawie i ceny. Seed usuwa kursy spoza listy. Nowy kurs **`waitlist-test`**: dokładnie dwa miejsca (`1-1`, `1-2`, jeden wagon), cena 29,00 zł. |
+| D33 | **`waitlistId` to 32 znaki hex z `crypto.randomBytes(16)`**, a nie ObjectId. Kto zna id, ten może wypisać zapis, więc id nie może dać się zgadnąć (Z62). Adres `/waitlist/<id>` jest dla klienta jedynym kluczem do zapisu — strona prosi, żeby go zachował. |
 
 ## §0a. [E3] Decyzje lidera (Etap III)
 
@@ -48,6 +66,8 @@ Zmiany względem Etapu I są oznaczone **[E2]**, względem Etapu II — **[E3]**
 - **[E2]** Stripe: oficjalna paczka `stripe` (Node), wyłącznie tryb testowy. Lokalnie webhooki przekierowuje Stripe CLI: `stripe listen --forward-to localhost:3000/api/webhooks/stripe`.
 - **[E3]** Voucherify: zwykły `fetch` do REST API (bez SDK) — Loyalty Hub **v2** (`/v2/loyalties/programs/…`) plus `/v1/customers` do założenia klienta; nagłówki `X-App-Id` i `X-App-Token`, projekt **Sandbox**, region Europe (`https://api.voucherify.io`). Każde wywołanie z timeoutem 5 s. **Zmiana punktów w v2 jest asynchroniczna:** odpowiedź to transakcja `lctx_…` w stanie `PENDING`, a o wyniku (`APPROVED` / `REJECTED`) mówi dopiero lista transakcji karty (§3, „Operacje na punktach”). Sandbox: **100 wywołań na godzinę** na cały projekt — liczymy je (§3, „Budżet wywołań”).
 - **[E3]** Resend: zwykły `fetch` do `POST https://api.resend.com/emails` (bez SDK), `Authorization: Bearer re_…`, nadawca `onboarding@resend.dev`. Bez własnej domeny Resend dostarcza tylko na adres właściciela konta i adresy testowe (`delivered@resend.dev`, `bounced@resend.dev`, z dowolną etykietą po `+`); inny adres → `403` od Resend, czyli mail „failed” (D19).
+- **[E4]** Resend webhook: endpoint `https://<adres>/api/webhooks/resend` w Resend → Webhooks, zdarzenia `email.bounced` i `email.failed`. Resend podpisuje go przez Svix (D31). Adresy testowe: `delivered+…@resend.dev` (doręczony), `bounced@resend.dev` / `bounced+…@resend.dev` (odrzucony → webhook `email.bounced`). Darmowy plan: **100 maili dziennie** i limit żądań na sekundę (`429`).
+- **[E4]** Zegar: darmowe konto na cron-job.org, zadanie co minutę `GET https://<adres>/api/cron/waitlist` z nagłówkiem `Authorization: Bearer <CRON_SECRET>`. Vercel Cron na darmowym planie działa najwyżej raz dziennie, więc służy tylko za zapas.
 - Wdrożenie: Vercel (region `fra1`, klaster Atlas we Frankfurcie).
 - Zmienne środowiskowe (`.env.local`, wzór w `.env.example`). **Klucze tylko na serwerze: nigdy w repo, nigdy z prefiksem `NEXT_PUBLIC_`, nigdy w odpowiedzi API.**
 
@@ -70,7 +90,8 @@ Zmiany względem Etapu I są oznaczone **[E2]**, względem Etapu II — **[E3]**
 | **[E3]** `MAIL_PROVIDER` | `resend` | `resend` albo `log` (testy, lokalnie); na Vercelu tylko `resend` (D21) |
 | **[E3]** `RESEND_API_KEY` | `re_…` | klucz API Resend (uprawnienie „Sending access”) |
 | **[E3]** `MAIL_FROM` | `Konduktor <onboarding@resend.dev>` | nadawca maili |
-| **[E3]** `CRON_SECRET` | losowy ciąg ≥ 32 znaki | Vercel wysyła go jako `Authorization: Bearer …` do `/api/cron/settle` |
+| **[E3]** `CRON_SECRET` | losowy ciąg ≥ 32 znaki | Vercel wysyła go jako `Authorization: Bearer …` do `/api/cron/settle`; **[E4]** ten sam nagłówek wysyła cron-job.org do `/api/cron/waitlist` |
+| **[E4]** `RESEND_WEBHOOK_SECRET` | `whsec_…` | sekret podpisu webhooka Resend (Resend → Webhooks → endpoint → Signing secret) |
 
 - Next 15: `params` i `searchParams` są **Promise** (`const { id } = await params`). `useSearchParams()` w komponencie klienckim wymaga `<Suspense>`.
 - Każdy route handler: `export const dynamic = "force-dynamic"`. Frontend pobiera dane z `cache: "no-store"`.
@@ -94,7 +115,7 @@ type TrainEvent = {
 };
 ```
 
-- 3 kursy, każdy 2 wagony × 20 miejsc, stałe `_id`, daty w grudniu 2026, ceny z D4. Waluta zawsze PLN.
+- 3 kursy, każdy 2 wagony × 20 miejsc, stałe `_id`, ceny z D4. Waluta zawsze PLN. **[E4]** Daty w czerwcu 2027 (D32) i czwarty kurs `waitlist-test`: jeden wagon z dwoma miejscami (`seats: ["1-1", "1-2"]`), cena `2900`.
 
 ### seatId
 
@@ -138,7 +159,8 @@ type Reservation = {
     resendId?: string;
     lastError?: string;          // krótki opis do logów/diagnozy, nigdy nie wraca w API
     at: Date;
-  };
+  };                             // [E4] status może być też "bounced" — webhook Resend; tylko informacja, bilet działa dalej
+  waitlistId?: string;           // [E4] oferta z listy oczekujących (D25); unikalne — jeden zapis = najwyżej jedna rezerwacja
 };
 
 // [E3] Każda operacja w Voucherify przechodzi: (brak) → "pending" (zajęta atomowo, trwa wywołanie)
@@ -159,7 +181,9 @@ Indeksy (`ensureIndexes()` w `src/lib/db.ts`):
 - **[E2]** `{ "payment.sessionId": 1 }`,
 - **[E3]** `{ email: 1, "loyalty.spend.status": 1 }` — szukanie rezerwacji z punktami do zwrotu dla e-maila,
 - **[E3]** `{ "loyalty.spend.status": 1, expiresAt: 1 }` — dzienny cron,
-- **[E3]** `{ status: 1, "loyalty.earn.status": 1 }` — naliczenia do ponowienia.
+- **[E3]** `{ status: 1, "loyalty.earn.status": 1 }` — naliczenia do ponowienia,
+- **[E4]** UNIKALNY `{ waitlistId: 1 }` z `partialFilterExpression: { waitlistId: { $type: "string" } }` — dwa przebiegi kolejki nie zrobią dwóch rezerwacji dla jednego zapisu,
+- **[E4]** `{ "ticketEmail.resendId": 1 }` z `partialFilterExpression: { "ticketEmail.resendId": { $type: "string" } }` — webhook Resend szuka maila z biletem.
 
 ### [E3] Kolekcja `loyalty_members`
 
@@ -183,6 +207,64 @@ type LoyaltyMember = {
 
 Zajęte miejsce (`takenSeats`) = `active: true` ORAZ (`status: "paid"` LUB `expiresAt > now`). Opłacone miejsce **nigdy** nie wraca do puli.
 
+### [E4] Kolekcja `waitlist` (lista oczekujących)
+
+```ts
+type WaitlistEntry = {
+  _id: string;                   // waitlistId: 32 znaki hex z crypto.randomBytes(16) (D33)
+  eventId: string;
+  customerName: string;          // walidacja jak w rezerwacji
+  email: string;                 // po trim + lowercase (D13); NIGDY nie wraca w API
+  seq: number;                   // kolejność na kursie, z atomowego licznika waitlist_state.seq; nigdy się nie zmienia
+  status: "waiting" | "offered" | "done" | "missed" | "left";
+  active: boolean;               // true dla waiting i offered — ustawiane w tym samym update co status
+  joinedAt: Date;
+  updatedAt: Date;
+  reservationId?: string;        // od offered: rezerwacja oferty (hex ObjectId)
+  seatId?: string;               // od offered
+  offerExpiresAt?: Date;         // = expiresAt rezerwacji oferty
+  missedReason?: "expired" | "undeliverable" | "departed";
+  offerEmail?: {                 // mail z ofertą (karta C) — jak ticketEmail w E3
+    status: "sending" | "sent" | "retry" | "failed" | "bounced";
+    attempts: number;
+    resendId?: string;
+    lastError?: string;          // tylko do logów, nigdy w API
+    at: Date;
+  };
+};
+```
+
+Przejścia statusu — każde jednym atomowym `findOneAndUpdate` z warunkiem na obecny status:
+
+| Przejście | Kto (funkcja) | Warunek |
+|---|---|---|
+| (brak) → `waiting` | A `joinWaitlist` | kurs wyprzedany i nie odjechał; brak aktywnego zapisu tego e-maila na kursie (unikalny indeks) |
+| `waiting` → `left` | A `leaveWaitlist` | `status: "waiting"` |
+| `waiting` → `offered` | B `processWaitlist` | pod blokadą kursu, po wstawieniu rezerwacji z tym `waitlistId` |
+| `offered` → `done` | B `processWaitlist` | rezerwacja oferty `paid` |
+| `offered` → `missed` (`expired`) | B `processWaitlist` | rezerwacja nieopłacona i nieważna: `expired`, `active: false` albo `expiresAt` minęło ponad 10 s temu (D27) |
+| `offered` → `missed` (`undeliverable`) | B `markOfferUndeliverable` (woła C) | rezerwacja nieopłacona (D29) |
+| `offered` → `left` | B `cancelOffer` (woła A przy `DELETE`) | rezerwacja nieopłacona (D30) |
+| `waiting` → `missed` (`departed`) | B `processWaitlist` | kurs odjechał |
+
+- **Pozycja w kolejce:** dla `waiting` = 1 + liczba zapisów `waiting` na tym kursie z mniejszym `seq`; dla pozostałych statusów `null`.
+- Zapis po `left` / `missed` / `done` może zapisać się ponownie — dostaje nowy `waitlistId` i trafia na koniec kolejki.
+
+Indeksy (`ensureIndexes()`):
+- UNIKALNY `{ eventId: 1, email: 1 }` z `partialFilterExpression: { active: true }` — jeden aktywny zapis e-maila na kurs (Z60),
+- UNIKALNY `{ eventId: 1, seq: 1 }`,
+- `{ eventId: 1, status: 1, seq: 1 }` — pierwsza osoba w kolejce i pozycja,
+- `{ active: 1, eventId: 1 }` — zegar szuka kursów z kolejką,
+- `{ "offerEmail.resendId": 1 }` z `partialFilterExpression: { "offerEmail.resendId": { $type: "string" } }` — webhook Resend.
+
+### [E4] Kolekcja `waitlist_state`
+
+`{ _id: <eventId>, seq: number, lockUntil?: Date }` — licznik kolejności (`$inc` przy każdym zapisie, `upsert`) i blokada przetwarzania kursu (D26): przejęcie to `findOneAndUpdate({ _id, $or: [{ lockUntil: { $exists: false } }, { lockUntil: { $lt: teraz } }] }, { $set: { lockUntil: teraz + 15 s } })`. Zwolnienie: `$unset` po skończeniu (w `finally`). Funkcja, która padła, zostawia blokadę najwyżej na 15 s.
+
+### [E4] Kolekcja `resend_events`
+
+`{ _id: <svix-id>, type, emailId, outcome: "offer_undeliverable" | "ticket_bounced" | "unmatched" | "ignored", receivedAt }` — log webhooków Resend i ochrona przed podwójnym przetworzeniem (Resend ponawia). `unmatched` = odbicie maila, którego `resendId` jeszcze nie zapisaliśmy (webhook szybszy niż nasz zapis); `sendOfferEmail` po zapisaniu `resendId` sprawdza tę kolekcję i stosuje odbicie (Z67). Indeks `{ emailId: 1 }`.
+
 ### [E2] Kolekcja `stripe_events`
 
 `{ _id: <event.id "evt_...">, type, reservationId?, outcome: "paid" | "refunded" | "ignored", receivedAt }`. Log i ochrona przed podwójnym przetworzeniem tego samego zdarzenia (Stripe ponawia webhooki).
@@ -201,15 +283,20 @@ Wszystkie odpowiedzi to JSON. Daty to ISO stringi, kwoty to grosze (liczby całk
 
 | Metoda i ścieżka | Sukces | Błędy |
 |---|---|---|
-| `GET /api/events` | `200` `TrainEvent[]` (z `price`) posortowane po `startsAt` | `500` |
-| `GET /api/events/:id` | `200` `{ event, takenSeats }` (`event.price`) | `404 EVENT_NOT_FOUND` |
+| `GET /api/events` | `200` `TrainEvent[]` (z `price`) posortowane po `startsAt`; **[E4]** zawiera kurs `waitlist-test` z dokładnie dwoma miejscami | `500` |
+| `GET /api/events/:id` | `200` `{ event, takenSeats }` (`event.price`), **[E4]** + `soldOut` (D24) | `404 EVENT_NOT_FOUND` |
+| **[E4]** `POST /api/events/:id/waitlist` body `{ email, customerName }` | `201` `{ waitlistId, position }` (`position` od 1); powtórzony zapis tego samego e-maila (aktywny) → `200` z tym samym `waitlistId` i aktualną pozycją | `400 VALIDATION_ERROR`, `404 EVENT_NOT_FOUND`, `409 EVENT_NOT_SOLD_OUT`, `409 EVENT_DEPARTED`, `409 WAITLIST_FULL`, `429 RATE_LIMITED` |
+| **[E4]** `GET /api/waitlist/:id` | `200` `{ waitlistId, eventId, status, position, reservationId?, offerExpiresAt? }` — `position` liczba dla `waiting`, inaczej `null`; `reservationId` dla `offered` i `done`; `offerExpiresAt` dla `offered` | `404 WAITLIST_NOT_FOUND`, `429 RATE_LIMITED` |
+| **[E4]** `DELETE /api/waitlist/:id` | `200` — ta sama odpowiedź co `GET`, po wypisaniu `status: "left"` (D30) | `404 WAITLIST_NOT_FOUND`, `409 ALREADY_PAID`, `429 RATE_LIMITED` |
 | `POST /api/reservations` body `{ eventId, seatId, customerName, email }` | `201` `{ reservationId, expiresAt, amount }`; **[E2]** powtórzone identyczne → `200` z tą samą rezerwacją | `400 VALIDATION_ERROR`, `400 INVALID_SEAT`, `404 EVENT_NOT_FOUND`, `409 SEAT_TAKEN`, `409 EVENT_DEPARTED`, **[E2]** `429 RATE_LIMITED` |
 | **[E2]** `POST /api/reservations/:id/checkout`, **[E3]** body opcjonalne `{ points }` | `200` `{ url, pointsUsed, cardAmount }` — strona płatności Stripe na `cardAmount` (ponownie: ten sam `url`) | `404 RESERVATION_NOT_FOUND`, `410 RESERVATION_EXPIRED`, `409 ALREADY_PAID`, `429 RATE_LIMITED`, `503 PAYMENT_UNAVAILABLE`, **[E3]** `400 VALIDATION_ERROR` (zły `points`), `400 POINTS_OVER_LIMIT`, `409 INSUFFICIENT_POINTS`, `409 POINTS_LOCKED`, `409 LOYALTY_BUSY`, `503 LOYALTY_UNAVAILABLE` |
 | **[E3]** `GET /api/loyalty?email=…` | `200` `{ email, points }` — saldo (e-mail po normalizacji D13); e-mail bez karty → `points: 1000` | `400 VALIDATION_ERROR`, `429 RATE_LIMITED`, `503 LOYALTY_UNAVAILABLE` |
 | **[E3]** `GET /api/reservations/:id/points` | `200` `{ balance, maxPoints, pointsUsed, locked }` — podpowiedź do pola „Użyj punktów” (e-mail z rezerwacji, nie z URL) | `404 RESERVATION_NOT_FOUND`, `429 RATE_LIMITED`, `503 LOYALTY_UNAVAILABLE` |
 | **[E3]** `GET /api/cron/settle` (nagłówek `Authorization: Bearer <CRON_SECRET>`) | `200` `{ refunded, earned, emails }` — dzienne domknięcie zaległych zwrotów, naliczeń i maili | `401` bez poprawnego sekretu |
+| **[E4]** `GET /api/cron/waitlist` (nagłówek `Authorization: Bearer <CRON_SECRET>`) | `200` `{ events, offered, missed, emails }` — przebieg kolejek wszystkich kursów z aktywnymi zapisami i zaległe maile z ofertą (zegar co minutę) | `401` bez poprawnego sekretu |
+| **[E4]** `POST /api/webhooks/resend` (surowe body + nagłówki `svix-*`) | `200` `{ received: true }` | `400 INVALID_SIGNATURE`; `500` przy błędzie po naszej stronie (Resend ponowi) |
 | **[E2]** `POST /api/webhooks/stripe` (surowe body + nagłówek `Stripe-Signature`) | `200` `{ received: true }` | `400 INVALID_SIGNATURE`; `500` przy błędzie po naszej stronie (Stripe ponowi) |
-| `GET /api/reservations/:id` | `200` `{ reservationId, eventId, seatId, customerName, status, amount, expiresAt, serverNow, code?, event }`, **[E3]** + `pointsUsed` (liczba, 0 bez punktów), `cardAmount` (`amount − pointsUsed`), `pointsEarned` (liczba po opłaceniu, wcześniej `null`) | `404 RESERVATION_NOT_FOUND` |
+| `GET /api/reservations/:id` | `200` `{ reservationId, eventId, seatId, customerName, status, amount, expiresAt, serverNow, code?, event }`, **[E3]** + `pointsUsed` (liczba, 0 bez punktów), `cardAmount` (`amount − pointsUsed`), `pointsEarned` (liczba po opłaceniu, wcześniej `null`), **[E4]** + `fromWaitlist` (`true` dla oferty z listy oczekujących) | `404 RESERVATION_NOT_FOUND` |
 | `GET /api/tickets/:code` | `200` `{ code, seatId, customerName, amount, paidAt, event }`, **[E3]** + `pointsUsed`, `cardAmount`, `pointsEarned` — tylko opłacone | `404 TICKET_NOT_FOUND` |
 | `POST /api/reservations/:id/purchase` (zgodność z Etapem I, D5) | `200` `{ code }` gdy `paid` | `402 PAYMENT_REQUIRED` gdy `held`, `410 RESERVATION_EXPIRED`, `404 RESERVATION_NOT_FOUND` |
 
@@ -287,13 +374,57 @@ Czyli kilkanaście zakupów na godzinę na cały zespół i CEO — dlatego loka
 
 **Limit ruchu [E3]:** kubełki `reservations`, `checkout` jak w Etapie II, nowy `loyalty` dla `GET /api/loyalty` i `GET /api/reservations/:id/points` (40 / 10 s / IP). Cron i webhook bez limitu.
 
+### [E4] Lista oczekujących — szczegóły
+
+**Zapis — `POST /api/events/:id/waitlist` (karta A), kolejność:**
+1. limit ruchu (kubełek `waitlist`, 40 / 10 s / IP — wspólny dla `POST`, `GET` i `DELETE` listy), przed walidacją,
+2. walidacja jak w rezerwacji: body to obiekt JSON ≤ 10 kB, `email` i `customerName` to stringi, `customerName` 1–100 znaków bez znaków sterujących, `email` ≤ 254 znaki i ten sam regex; e-mail po normalizacji D13 → `400 VALIDATION_ERROR`,
+3. kurs: brak → `404 EVENT_NOT_FOUND`, odjechał → `409 EVENT_DEPARTED`,
+4. `processWaitlist(eventId)` (B), potem `soldOut` (D24); nie wyprzedany → `409 EVENT_NOT_SOLD_OUT`,
+5. aktywny zapis tego e-maila na kursie → `200` z jego `waitlistId` i pozycją,
+6. aktywnych zapisów na kursie ≥ 200 → `409 WAITLIST_FULL`,
+7. `seq` z `waitlist_state` (`$inc`, `upsert`), wstawienie `waiting`; `E11000` na `{ eventId, email }` (równoległy zapis tego samego e-maila) → odczyt zwycięzcy → `200`. Sukces → `201 { waitlistId, position }`.
+
+**Odczyt — `GET /api/waitlist/:id` (karta A):** limit ruchu → id musi pasować do `^[0-9a-f]{32}$` (inaczej `404`, nigdy `500`) → zapis → `processWaitlist(entry.eventId)` → ponowny odczyt → odpowiedź z jawnej listy pól (bez e-maila i imienia).
+
+**Wypisanie — `DELETE /api/waitlist/:id` (karta A, D30):** limit ruchu → id → `waiting` → `left` atomowo; `offered` → `cancelOffer(id)` (B), które zwraca `"left"` albo `"done"` (rezerwacja zdążyła się opłacić → `409 ALREADY_PAID`); `done` → `409 ALREADY_PAID`; `left`/`missed` → `200` bez zmian. Potem `processWaitlist(eventId)`, żeby zwolnione miejsce od razu dostała następna osoba.
+
+**Przebieg kolejki — `processWaitlist(eventId)` (karta B, D26–D28):** przejmuje blokadę kursu; zajęta → `{ skipped: true }` od razu. Pod blokadą, po kolei:
+1. kurs odjechał → wszystkie `waiting` → `missed` (`departed`); koniec,
+2. każdy `offered`: rezerwacja `paid` → `done`; nieopłacona i nieważna (D27) → `missed` (`expired`),
+3. wolne miejsca = miejsca kursu bez aktywnej rezerwacji, która jest `paid` albo ma `expiresAt > teraz − 10 s` (D27), w kolejności `event.seats`,
+4. dla każdego wolnego miejsca, dopóki ktoś czeka: pierwszy `waiting` (najmniejszy `seq`) → `releaseExpired(eventId, seatId)` → wstawienie rezerwacji (`held`, `amount = event.price`, e-mail i imię z zapisu, `expiresAt = min(teraz + TTL, odjazd)`, `waitlistId`) → zapis `waiting` → `offered` z `reservationId`, `seatId`, `offerExpiresAt`. Gdy zapis zdążył zmienić status (np. `left`), świeżo wstawiona rezerwacja jest od razu zamykana (`expired`, `active: false`) i bierzemy następną osobę. `E11000` na miejscu → miejsce zajęte, następne miejsce. `E11000` na `waitlistId` → rezerwacja już jest (przerwany przebieg) → tylko przejście do `offered`,
+5. dla każdej nowej oferty `runAfterResponse("waitlist:offer", () => sendOfferEmail(waitlistId))` (C),
+6. zwolnienie blokady (`finally`). Zwraca `{ offered, missed, done, skipped }`.
+
+Błędy w środku `processWaitlist` łapie i loguje sama (zwraca `skipped: true`) — awaria kolejki nie może zepsuć `GET /api/events/:id` ani rezerwacji. Kurs bez aktywnych zapisów kończy się na jednym `countDocuments` bez przejmowania blokady.
+
+**Zamknięcie oferty (karta B):** `cancelOffer(waitlistId)` i `markOfferUndeliverable(waitlistId, reason)` najpierw zamykają rezerwację oferty jednym `findOneAndUpdate({ _id, status: "held" }, { status: "expired", active: false })`. Trafiło → zapis `offered` → `left` / `missed`. Nie trafiło, bo rezerwacja jest `paid` → zapis `done`. Spóźniona płatność za zamkniętą ofertę dostaje zwrot pieniędzy (D8), a pobrane punkty wracają przez `settleLoyalty` (D17). Na końcu `processWaitlist(eventId)`.
+
+**Mail z ofertą — `sendOfferEmail(waitlistId)` (karta C, D29):**
+- tylko dla zapisu `offered` z `offerExpiresAt > teraz`; atomowe zajęcie `offerEmail` (brak / `retry` / `sending` starsze niż 2 min → `sending`, `attempts + 1`),
+- Resend z `Idempotency-Key: offer-<reservationId>` i `tags: [{ name: "kind", value: "offer" }, { name: "waitlist_id", value: <waitlistId> }]`, do e-maila z zapisu,
+- temat „Zwolniło się miejsce — <pociąg> <relacja>, zapłać do <HH:MM>”. Treść: nazwa kursu, odjazd (Europe/Warsaw), wagon i miejsce (`seatLabel`), cena, „Miejsce czeka na Ciebie do 14:32”, link `APP_URL/reservations/<reservationId>`, „Możesz zapłacić częściowo punktami”. Dane klienta przez escape (Z48), wersja `text` obok `html`,
+- `2xx` → `sent` + `resendId`, potem sprawdzenie `resend_events` z `outcome: "unmatched"` dla tego `resendId` (odbicie szybsze niż nasz zapis) → `markOfferUndeliverable`; `409` idempotencji → `sent`; `429` / `5xx` / sieć → `retry` (do 5 prób, ponawia zegar i odczyty, dopóki oferta ważna), po 5 → `failed` i `markOfferUndeliverable(…, "failed")`; inne `4xx` (np. `403` adres spoza testowych) → `failed` i `markOfferUndeliverable(…, "failed")`; brak klucza → `failed` + `console.error`, bez `markOfferUndeliverable` (to awaria konfiguracji, nie adresu). Nigdy nie rzuca,
+- provider `log` (D21): `console.log` tematu i tekstu, `sent` z `resendId: "log"`.
+
+**Webhook Resend — `POST /api/webhooks/resend` (karta C, D31):**
+- surowe body (`await req.text()`, > 1 MB → `400`), podpis Svix: treść `<svix-id>.<svix-timestamp>.<body>`, HMAC-SHA256 kluczem z base64 po zdjęciu prefiksu `whsec_`, wynik base64 porównany stałoczasowo z każdym `v1,<podpis>` z nagłówka `svix-signature` (oddzielone spacjami); znacznik czasu dalej niż ±5 min → `400`; brak sekretu w env → `400` + `console.error`,
+- `svix-id` już w `resend_events` → `200` bez zmian,
+- `email.bounced` / `email.failed`: zapis po tagu `waitlist_id` albo po `offerEmail.resendId = data.email_id` → `offerEmail.status: "bounced"` i `markOfferUndeliverable(waitlistId, "bounced")` (outcome `offer_undeliverable`); rezerwacja z `ticketEmail.resendId = data.email_id` → `ticketEmail.status: "bounced"` (outcome `ticket_bounced`, bilet działa dalej); nic nie pasuje → `unmatched`. Inne typy → `ignored`,
+- błąd bazy → `500` (Resend ponowi); wpis w `resend_events` dopiero po przetworzeniu.
+
+**Zegar — `GET /api/cron/waitlist` (karta B):** sekret jak w `/api/cron/settle` → `processAllWaitlists()` (kursy z aktywnymi zapisami, każdy przez `processWaitlist`) i `retryOfferEmails()` (C: zapisy `offered` z `offerEmail` `retry`, bez `offerEmail` dłużej niż 30 s albo `sending` starsze niż 2 min). Woła go cron-job.org co minutę, a `vercel.json` dodatkowo raz dziennie.
+
+**Budżet Resend:** 100 maili dziennie na cały zespół i CEO (bilety + oferty). Testy i lokalna praca na `MAIL_PROVIDER=log`; atak na produkcji wysyła najwyżej kilka maili z ofertą na przebieg.
+
 ## §4. Format błędów
 
 ```json
 { "error": "SEAT_TAKEN", "message": "To miejsce jest już zajęte." }
 ```
 
-- `error` — stały kod: `VALIDATION_ERROR`, `INVALID_SEAT`, `EVENT_NOT_FOUND`, `EVENT_DEPARTED`, `SEAT_TAKEN`, `RESERVATION_NOT_FOUND`, `RESERVATION_EXPIRED`, `TICKET_NOT_FOUND`, `INTERNAL_ERROR`, **[E2]** `ALREADY_PAID` (409), `PAYMENT_REQUIRED` (402), `RATE_LIMITED` (429), `INVALID_SIGNATURE` (400), `PAYMENT_UNAVAILABLE` (503), **[E3]** `POINTS_OVER_LIMIT` (400, „Punktami zapłacisz najwyżej połowę ceny: 4450 pkt.”), `INSUFFICIENT_POINTS` (409, „Masz za mało punktów: 820 pkt.”), `POINTS_LOCKED` (409, „Punkty dla tej płatności są już ustalone: 1000 pkt.”), `LOYALTY_BUSY` (409, „Trwa inna płatność punktami tego klienta. Spróbuj za chwilę.”), `LOYALTY_UNAVAILABLE` (503, „Punkty chwilowo nie działają. Możesz zapłacić bez punktów.”), `UNAUTHORIZED` (401, cron).
+- `error` — stały kod: `VALIDATION_ERROR`, `INVALID_SEAT`, `EVENT_NOT_FOUND`, `EVENT_DEPARTED`, `SEAT_TAKEN`, `RESERVATION_NOT_FOUND`, `RESERVATION_EXPIRED`, `TICKET_NOT_FOUND`, `INTERNAL_ERROR`, **[E2]** `ALREADY_PAID` (409), `PAYMENT_REQUIRED` (402), `RATE_LIMITED` (429), `INVALID_SIGNATURE` (400), `PAYMENT_UNAVAILABLE` (503), **[E3]** `POINTS_OVER_LIMIT` (400, „Punktami zapłacisz najwyżej połowę ceny: 4450 pkt.”), `INSUFFICIENT_POINTS` (409, „Masz za mało punktów: 820 pkt.”), `POINTS_LOCKED` (409, „Punkty dla tej płatności są już ustalone: 1000 pkt.”), `LOYALTY_BUSY` (409, „Trwa inna płatność punktami tego klienta. Spróbuj za chwilę.”), `LOYALTY_UNAVAILABLE` (503, „Punkty chwilowo nie działają. Możesz zapłacić bez punktów.”), `UNAUTHORIZED` (401, cron), **[E4]** `EVENT_NOT_SOLD_OUT` (409, „Na ten kurs są jeszcze wolne miejsca — zarezerwuj od razu.”), `WAITLIST_FULL` (409, „Lista oczekujących na ten kurs jest pełna.”), `WAITLIST_NOT_FOUND` (404, „Nie znaleziono zapisu na listę oczekujących.”).
 - `message` — po polsku, dla człowieka. Helper: `jsonError(status, error, message)`, **[E2]** `rateLimited(retryAfterSeconds)` z `src/lib/errors.ts`.
 - `5xx` nigdy nie zawiera stack trace, treści wyjątku ani komunikatu Stripe, **[E3]** Voucherify ani Resend. Szczegóły tylko w `console.error`.
 - **[E3]** Odmowy punktowe mają dodatkowe pole liczbowe, żeby frontend nie parsował komunikatu: `POINTS_OVER_LIMIT` → `maxPoints`, `INSUFFICIENT_POINTS` → `balance`, `POINTS_LOCKED` → `pointsUsed`.
@@ -311,6 +442,9 @@ Czyli kilkanaście zakupów na godzinę na cały zespół i CEO — dlatego loka
 | **[E3]** `/reserve` | po wpisaniu poprawnego e-maila: „Masz 1000 pkt (10,00 zł)” (GET `/api/loyalty`, z opóźnieniem 500 ms po pisaniu, jedno żądanie naraz) | A (Mateusz) |
 | **[E3]** `/reservations/:param` (licznik) | pole „Użyj punktów” z podpowiedzią „najwięcej 1000 pkt” i przyciskiem „Użyj wszystkich”; cena i przycisk zmieniają się od razu: „Zapłać 79,00 zł”; po pierwszym „Zapłać” pole zablokowane (D16) | B (Mateusz) |
 | **[E3]** `/reservations/:kod` (bilet) i `/payment/success` | podsumowanie: „Kartą 79,00 zł · punktami 1000 pkt (10,00 zł) · zebrane punkty: 790” | C (Mateusz) |
+| **[E4]** `/events/:id` | `soldOut` → „Wszystkie miejsca zajęte” i formularz „Powiadom mnie” (imię, e-mail; te same komunikaty walidacji co `/reserve`) zamiast mapy do klikania | A (Kamil) |
+| **[E4]** `/waitlist/:id` | `waiting`: „Jesteś 3. w kolejce” + „Zachowaj ten adres — po nim sprawdzisz kolejkę i wypiszesz się” + „Wypisz mnie”; `offered`: „Zwolniło się miejsce 1-2! Czeka na Ciebie do 14:32” + „Przejdź do płatności” (`/reservations/<reservationId>`) + „Wypisz mnie”; `done`: „Kupiłeś bilet” + link do rezerwacji; `missed`: „Nie zdążyłeś zapłacić” albo „Mail do Ciebie nie doszedł”, i „Zapisz się ponownie”, jeśli kurs dalej wyprzedany; `left`: „Wypisałeś się”. Odpytuje `GET` co 5 s, czas z `serverNow` nie jest potrzebny — godzina z `offerExpiresAt` | A (Kamil) |
+| **[E4]** `/reservations/:param` (licznik) | `fromWaitlist` → nad licznikiem „Miejsce z listy oczekujących — czeka na Ciebie do 14:32” | C (Mateusz, prompt M2) |
 
 Przepływ (dane tylko przez URL, bez localStorage):
 1. Mapa → `/reserve` → `POST /api/reservations` → `/reservations/<reservationId>` (licznik, cena).
@@ -318,6 +452,7 @@ Przepływ (dane tylko przez URL, bez localStorage):
 3. Zapłacone → Stripe wraca na `/payment/success?reservationId=…` → strona odpytuje `GET /api/reservations/:id` co 2 s (do 60 s) → `paid` → `router.replace("/reservations/<code>")` → bilet.
 4. Przerwane („Wróć” na stronie Stripe) → `/payment/cancel?reservationId=…` → licznik + „Zapłać ponownie” (ten sam `url`); po czasie „Rezerwacja wygasła, miejsce wróciło do puli”.
 5. **Bilet nigdy nie wynika z samego adresu powrotu** — tylko z `status: "paid"` w bazie.
+6. **[E4]** Wyprzedany kurs → „Powiadom mnie” (imię, e-mail) → `POST /api/events/:id/waitlist` → `/waitlist/<waitlistId>` (pozycja, odpytuje co 5 s, „Wypisz mnie”). Zwolnione miejsce → strona kolejki pokazuje „Zwolniło się miejsce” z przyciskiem do płatności, a mail prowadzi na `/reservations/<reservationId>` → dalej jak punkt 2.
 
 ## §6. Właściciele plików
 
@@ -325,13 +460,15 @@ Edytujesz tylko swoje pliki. Zmiana w cudzym pliku = wiadomość do lidera. Wyj�
 
 **[E3] Karty Etapu III:** Eryk — **karta A (konto punktowe)**, Kamil — **karta B (płatność punktami)**, Mateusz — **karta C (mail z biletem)** i cały frontend punktów.
 
+**[E4] Karty Etapu IV:** Kamil — **karta A (lista oczekujących: zapis, `soldOut`, odczyt, wypisanie, strony)**, Eryk — **karta B (miejsce dla pierwszej osoby: przebieg kolejki, oferty, zegar)**, Mateusz — **karta C (mail z ofertą i webhook Resend)**. Prompty lidera (M1 szkielet, M2 karta C, M3 atak i wdrożenie) odpala Kamil — pliki z tych promptów dalej należą do Mateusza, a review i merge robi Mateusz.
+
 | Osoba | Pliki |
 |---|---|
-| **Mateusz** (lider, karta C + frontend) | `CONTRACT.md`, `PROMPTY*.md`, `README.md`, `DEPLOY.md`, `DEMO.md`, `package.json` i lockfile, configi (w tym **[E3]** `vercel.json`), `.env.example`, `src/app/layout.tsx`, `src/app/globals.css`, `src/app/not-found.tsx`, `src/lib/types.ts`, `src/lib/errors.ts`, `src/lib/format.ts`, **[E3]** `src/lib/points.ts`, **[E3]** `src/lib/mail.ts`, **[E3]** `src/lib/after.ts`, `src/components/brand/**`, `src/components/reservation/**`, `src/components/payment/**`, **[E3]** `src/components/loyalty/**`, `src/app/reserve/**`, `src/app/reservations/**`, `src/app/payment/**`, `scripts/attack.mjs`, `scripts/reset.ts` |
-| **Kamil** (karta B: płatność punktami) | `src/data/events.ts`, `scripts/seed.ts`, `src/lib/events.ts`, `src/lib/seats.ts`, `src/app/page.tsx`, `src/app/events/**`, `src/app/api/events/**`, `src/components/events/**`, `src/lib/stripe.ts`, `src/lib/checkout.ts`, `src/lib/rateLimit.ts`, `src/app/api/reservations/[id]/checkout/**`, **[E3]** `src/lib/spend.ts`, **[E3]** `src/app/api/reservations/[id]/points/**` |
-| **Eryk** (karta A: konto punktowe) | `src/lib/db.ts`, `src/lib/config.ts`, `src/lib/reservations.ts`, `src/lib/validation.ts`, `src/app/api/reservations/**` (bez `checkout` i `points`), `src/app/api/tickets/**`, `src/lib/payments.ts`, `src/app/api/webhooks/**`, **[E3]** `src/lib/voucherify.ts`, **[E3]** `src/lib/loyalty.ts`, **[E3]** `src/app/api/loyalty/**`, **[E3]** `src/app/api/cron/**`, `tests/**`, `vitest.config.mts` |
+| **Mateusz** (lider, karta C + frontend) | `CONTRACT.md`, `PROMPTY*.md`, `README.md`, `DEPLOY.md`, `DEMO.md`, `package.json` i lockfile, configi (w tym **[E3]** `vercel.json`), `.env.example`, `src/app/layout.tsx`, `src/app/globals.css`, `src/app/not-found.tsx`, `src/lib/types.ts`, `src/lib/errors.ts`, `src/lib/format.ts`, **[E3]** `src/lib/points.ts`, **[E3]** `src/lib/mail.ts`, **[E3]** `src/lib/after.ts`, `src/components/brand/**`, `src/components/reservation/**`, `src/components/payment/**`, **[E3]** `src/components/loyalty/**`, `src/app/reserve/**`, `src/app/reservations/**`, `src/app/payment/**`, `scripts/attack.mjs`, `scripts/reset.ts`, **[E4]** `src/lib/resendWebhook.ts`, `src/app/api/webhooks/resend/**` (wyjątek w katalogu Eryka), `tests/offer-mail.test.ts`, `tests/resend-webhook.test.ts` |
+| **Kamil** (karta B: płatność punktami) | `src/data/events.ts`, `scripts/seed.ts`, `src/lib/events.ts`, `src/lib/seats.ts`, `src/app/page.tsx`, `src/app/events/**`, `src/app/api/events/**`, `src/components/events/**`, `src/lib/stripe.ts`, `src/lib/checkout.ts`, `src/lib/rateLimit.ts`, `src/app/api/reservations/[id]/checkout/**`, **[E3]** `src/lib/spend.ts`, **[E3]** `src/app/api/reservations/[id]/points/**`, **[E4]** `src/lib/waitlist.ts`, `src/app/api/events/[id]/waitlist/**`, `src/app/api/waitlist/**`, `src/app/waitlist/**`, `src/components/waitlist/**`, `tests/waitlist.test.ts` |
+| **Eryk** (karta A: konto punktowe) | `src/lib/db.ts`, `src/lib/config.ts`, `src/lib/reservations.ts`, `src/lib/validation.ts`, `src/app/api/reservations/**` (bez `checkout` i `points`), `src/app/api/tickets/**`, `src/lib/payments.ts`, `src/app/api/webhooks/**`, **[E3]** `src/lib/voucherify.ts`, **[E3]** `src/lib/loyalty.ts`, **[E3]** `src/app/api/loyalty/**`, **[E3]** `src/app/api/cron/**`, `tests/**`, `vitest.config.mts`, **[E4]** `src/lib/offers.ts`, `tests/offers.test.ts` |
 
-Testy: `tests/**` należą do Eryka, ale **każdy dopisuje testy swojej karty w nowym pliku** (`tests/spend.test.ts` — Kamil, `tests/mail.test.ts` — Mateusz). Wspólne `tests/setup-env.ts` i `tests/helpers.ts` zmienia tylko Eryk albo lider w szkielecie. W testach zawsze `LOYALTY_PROVIDER=memory` i `MAIL_PROVIDER=log` — żaden test nie woła prawdziwego Voucherify ani Resend.
+Testy: `tests/**` należą do Eryka, ale **każdy dopisuje testy swojej karty w nowym pliku** (`tests/spend.test.ts` — Kamil, `tests/mail.test.ts` — Mateusz, **[E4]** `tests/waitlist.test.ts` — Kamil, `tests/offers.test.ts` — Eryk, `tests/offer-mail.test.ts` i `tests/resend-webhook.test.ts` — Mateusz). Wspólne `tests/setup-env.ts` i `tests/helpers.ts` zmienia tylko Eryk albo lider w szkielecie. W testach zawsze `LOYALTY_PROVIDER=memory` i `MAIL_PROVIDER=log` — żaden test nie woła prawdziwego Voucherify ani Resend.
 
 Funkcje współdzielone (sygnatur nie zmieniamy; szkielet daje zaślepki):
 - `getTakenSeats(eventId)` — Eryk; woła Kamil. `getEvent(id)` — Kamil; woła Eryk.
@@ -347,13 +484,17 @@ Funkcje współdzielone (sygnatur nie zmieniamy; szkielet daje zaślepki):
 - **[E3]** `src/lib/payments.ts` (Eryk): po każdym przyjęciu płatności `runAfterResponse("payments:after", () => Promise.allSettled([earnForPurchase(id), sendTicketEmail(id)]))`.
 - **[E3]** `src/lib/after.ts` (Mateusz): `runAfterResponse(context, task)` — `after()` z `next/server`, a poza żądaniem (testy, skrypty) czeka na zadanie od razu; błąd zadania tylko w logu.
 - **[E3]** `src/lib/points.ts` (Mateusz): stałe i rachunki z §3; `formatPoints(n)` → `"1000 pkt"`. Używają wszyscy — **nikt nie liczy punktów inaczej**.
+- **[E4]** `src/lib/waitlist.ts` (Kamil, karta A): `WAITLIST_MAX_ACTIVE = 200`, `isWaitlistId(id): boolean`, `joinWaitlist(eventId, { email, customerName }): Promise<{ ok: true; created: boolean; waitlistId: string; position: number } | { ok: false; error: "EVENT_NOT_FOUND" | "EVENT_DEPARTED" | "EVENT_NOT_SOLD_OUT" | "WAITLIST_FULL" }>`, `getWaitlistStatus(id): Promise<WaitlistResponse | null>` (woła `processWaitlist`), `leaveWaitlist(id): Promise<{ ok: true; response: WaitlistResponse } | { ok: false; error: "WAITLIST_NOT_FOUND" | "ALREADY_PAID" }>`, `countWaiting(eventId): Promise<number>`, `isSoldOut(event, takenSeats): Promise<boolean>` (D24). Wołają: route'y listy i `GET /api/events/:id` (Kamil), `createReservation` (Eryk — `countWaiting`).
+- **[E4]** `src/lib/offers.ts` (Eryk, karta B): `processWaitlist(eventId): Promise<{ offered: number; missed: number; done: number; skipped: boolean }>` (nigdy nie rzuca), `processAllWaitlists(): Promise<{ events: number; offered: number; missed: number }>`, `cancelOffer(waitlistId): Promise<"left" | "done" | "not_offered">`, `markOfferUndeliverable(waitlistId, reason: "bounced" | "failed"): Promise<void>`. Woła Kamil (`waitlist.ts`, route kursu), Mateusz (`mail.ts`, webhook Resend) i cron.
+- **[E4]** `src/lib/mail.ts` (Mateusz, karta C): `sendOfferEmail(waitlistId): Promise<void>` (nigdy nie rzuca), `retryOfferEmails(): Promise<number>`; `src/lib/resendWebhook.ts`: `verifyResendSignature(rawBody, headers, secret, now?): boolean`, `handleResendEvent(event): Promise<"offer_undeliverable" | "ticket_bounced" | "unmatched" | "ignored">`. Woła Eryk (`offers.ts`, cron) i route webhooka.
+- **[E4]** `src/lib/reservations.ts` (Eryk): `createReservation` z kolejką (D28); `GET /api/reservations/:id` z `fromWaitlist`.
 
-Git: branch na kartę, PR do `master`, review robi lider. Conventional Commits.
-- `feature/e3-skeleton` (Mateusz, wchodzi pierwszy),
-- `feature/e3-spend` (Kamil),
-- `feature/e3-loyalty` (Eryk),
-- `feature/e3-mail-frontend` (Mateusz),
-- `feature/e3-attack` (Mateusz).
+Git: branch na kartę, PR do `master`, review robi lider. Conventional Commits. **[E4]**
+- `feature/e4-skeleton` (prompt M1, odpala Kamil, wchodzi pierwszy),
+- `feature/e4-waitlist` (Kamil, karta A),
+- `feature/e4-offers` (Eryk, karta B),
+- `feature/e4-offer-mail` (prompt M2, odpala Kamil, karta C),
+- `feature/e4-attack` (prompt M3, odpala Kamil, po merge A, B i C).
 
 ## §7. Lista zagrożeń
 
@@ -411,3 +552,30 @@ Punkty i maile to dwie nowe zewnętrzne usługi, tak jak Stripe. Kryteria Etapu 
 | **Z53** | Kwota z body checkoutu (`{ "amount": 100 }`, II.A1) | body: liczy się tylko `points` (D22); kwota z bazy | Kamil |
 | **Z54** | Zostawione punkty lub maile po awarii funkcji na Vercelu w połowie operacji | kroki `pending` starsze niż 2 min ponawia GET i dzienny cron (`/api/cron/settle`), po sprawdzeniu transakcji | Eryk + Mateusz |
 | **Z55** | Voucherify przyjął pobranie punktów, ale je odrzucił albo jeszcze przetwarza (v2 jest asynchroniczne) | sesja Stripe dopiero po `APPROVED`; `REJECTED` → `409 INSUFFICIENT_POINTS`; dalej `PENDING` → `503` i sprawdzenie po `reason` przy następnym kliknięciu | Kamil + Eryk |
+
+### [E4] Zagrożenia Etapu IV
+
+Lista oczekujących dokłada wyścigi o zwalniane miejsce, kolejkę, która musi ruszać bez klienta przy ekranie, i drugą stronę Resend (webhook). Kryteria Etapu IV jeszcze nie przyszły — tabela opiera się na PDF-ie etapu i kryteriach I–III.
+
+| # | Zagrożenie | Obrona | Kto |
+|---|---|---|---|
+| **Z56** | Zwolnione miejsce bierze zwykły klient, a nie pierwsza osoba z kolejki | `POST /api/reservations` najpierw przesuwa kolejkę, a gdy ktoś czeka → `409 SEAT_TAKEN` (D28); `soldOut` zostaje `true`, dopóki ktoś czeka (D24) | Eryk + Kamil |
+| **Z57** | Dwie oferty na to samo miejsce albo dwie rezerwacje dla jednego zapisu (równoległe odczyty, zegar, webhook) | jedna blokada kursu (D26) + unikalny indeks miejsca (Z1) + unikalny `waitlistId` w rezerwacjach | Eryk |
+| **Z58** | Kolejność złamana: druga osoba dostaje miejsce przed pierwszą | `seq` z atomowego licznika, nigdy się nie zmienia; oferty tylko pod blokadą, zawsze najmniejszy `seq` | Eryk + Kamil |
+| **Z59** | Zapis na kurs z wolnymi miejscami albo odjechany | `409 EVENT_NOT_SOLD_OUT` / `409 EVENT_DEPARTED` po przesunięciu kolejki | Kamil |
+| **Z60** | Ta sama osoba zapisuje się wiele razy (podwójny klik, równoległe zapisy, wielkie litery w e-mailu) | unikalny indeks `{ eventId, email }` dla aktywnych + normalizacja D13 → `200` z tym samym zapisem | Kamil |
+| **Z61** | Zalewanie kolejki fikcyjnymi e-mailami (każda oferta trzyma miejsce przez TTL) | limit ruchu `waitlist`, najwyżej 200 aktywnych zapisów na kurs; odbity mail od razu oddaje miejsce następnej osobie (D29). Świadome ryzyko: poprawny, ale cudzy adres trzyma miejsce do końca TTL — jak zwykła rezerwacja z Etapu I | Kamil + Eryk |
+| **Z62** | Wypisanie albo podgląd cudzego zapisu (zgadywanie `waitlistId`) | 128 losowych bitów z `crypto.randomBytes` (D33); zły format → `404`; odpowiedź bez e-maila i imienia | Kamil |
+| **Z63** | Wypisanie w trakcie oferty, a potem płatność ze starej strony Stripe | wypisanie zamyka rezerwację atomowo; spóźniona płatność → zwrot pieniędzy (D8), pobrane punkty wracają (D17); opłacona przed wypisaniem → `409 ALREADY_PAID`, bilet zostaje | Eryk + Kamil |
+| **Z64** | Osoba z ofertą nie płaci — miejsce stoi | oferta wygasa jak rezerwacja; przy odczycie albo w ciągu minuty (zegar) `missed` i oferta dla następnej osoby | Eryk |
+| **Z65** | Mail z ofertą nie dochodzi (`bounced@`, `403` adres spoza testowych, Resend leży) | odbicie z webhooka, `4xx` albo 5 nieudanych prób → `markOfferUndeliverable` → `missed` i następna osoba; `429`/`5xx` → ponowienie, dopóki oferta ważna | Mateusz + Eryk |
+| **Z66** | Sfałszowany webhook Resend („odbity”), żeby zabrać komuś miejsce | podpis Svix na surowym body, porównanie stałoczasowe, znacznik czasu ±5 min → `400`, nic się nie zmienia | Mateusz |
+| **Z67** | Resend ponawia webhook albo odbicie przychodzi, zanim zapisaliśmy `resendId` | `resend_events` po `svix-id`; przejścia warunkowe po statusie; odbicie bez dopasowania zapisane jako `unmatched` i zastosowane po zapisie `resendId`; tag `waitlist_id` w mailu | Mateusz |
+| **Z68** | Mail z ofertą wysłany dwa razy (odczyt + zegar + ponowienie) | atomowe zajęcie `offerEmail` + `Idempotency-Key: offer-<reservationId>` | Mateusz |
+| **Z69** | Nikt nie odświeża strony — kolejka i maile stoją (Vercel Cron raz dziennie) | zegar cron-job.org co minutę + przesunięcie przy każdym odczycie + dzienny Vercel Cron; zegar padnie → kolejka rusza przy odczycie | Eryk + Mateusz (konto) |
+| **Z70** | Funkcja pada w połowie tworzenia oferty (rezerwacja jest, zapis dalej `waiting`) | blokada wygasa po 15 s; następny przebieg trafia w unikalny `waitlistId` i kończy przejście do `offered` | Eryk |
+| **Z71** | Płatność punktami za miejsce z kolejki | oferta to zwykła rezerwacja: wszystkie zasady Etapu III (blokada punktów, zwrot przy wygaśnięciu, zwrot przy zamknięciu oferty) | Eryk + Kamil |
+| **Z72** | Kurs odjeżdża, a ludzie dalej czekają | `waiting` → `missed` (`departed`); oferta najpóźniej do odjazdu (`expiresAt ≤ startsAt`) | Eryk |
+| **Z73** | Limit Resend (100 maili dziennie, `429` na sekundę) | `429` → ponowienie; testy na `MAIL_PROVIDER=log`; atak z budżetem maili; mail z biletem i tak nie psuje biletu (D19) | Mateusz |
+| **Z74** | HTML albo link w imieniu wstrzyknięty do maila z ofertą | escape danych klienta jak w Z48; link tylko z `APP_URL` | Mateusz |
+| **Z75** | Awaria kolejki psuje rozkład albo rezerwacje | `processWaitlist` łapie własne błędy i zwraca `skipped`; kurs bez kolejki to jedno zapytanie | Eryk |
