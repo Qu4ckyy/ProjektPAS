@@ -1,6 +1,6 @@
 "use client";
-// [E4] „Powiadom mnie, gdy zwolni się miejsce” na wyprzedanym kursie (CONTRACT.md §5). Właściciel: Kamil.
-// STUB — minimalna wersja ze szkieletu; Kamil dopracowuje w K4 (mapa obok, odświeżenie po EVENT_NOT_SOLD_OUT).
+// [E4] „Powiadom mnie, gdy zwolni się miejsce” na wyprzedanym kursie (CONTRACT.md §5, D23). Właściciel: Kamil.
+// Te same komunikaty walidacji co /reserve (fields.ts + validateWaitlistBody), jedno żądanie naraz.
 import { useRouter } from "next/navigation";
 import { useId, useRef, useState } from "react";
 import { apiFetch, NETWORK_MESSAGE } from "@/components/reservation/api";
@@ -8,16 +8,19 @@ import { type FieldErrors, type FormFields, validateFields } from "@/components/
 import type { JoinWaitlistResponse } from "@/lib/types";
 import { FIELD_LIMITS, validateWaitlistBody } from "@/lib/validation";
 
-type Props = { eventId: string };
+type Props = {
+  eventId: string;
+  /** 409 EVENT_NOT_SOLD_OUT — miejsce zwolniło się, zanim klient wysłał formularz (rodzic odświeża mapę). */
+  onNotSoldOut: () => void;
+};
 
-export function WaitlistForm({ eventId }: Props) {
+export function WaitlistForm({ eventId, onNotSoldOut }: Props) {
   const router = useRouter();
   const formId = useId();
   const [fields, setFields] = useState<FormFields>({ customerName: "", email: "" });
   const [touched, setTouched] = useState({ customerName: false, email: false });
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [freed, setFreed] = useState(false);
   // Ref, nie tylko state: dwa szybkie kliknięcia trafiają, zanim React przerysuje przycisk.
   const submittingRef = useRef(false);
 
@@ -31,7 +34,10 @@ export function WaitlistForm({ eventId }: Props) {
     e.preventDefault();
     if (submittingRef.current) return;
     setTouched({ customerName: true, email: true });
-    if (errors.customerName || errors.email) return;
+    if (errors.customerName || errors.email) {
+      document.getElementById(`${formId}-${errors.customerName ? "customerName" : "email"}`)?.focus();
+      return;
+    }
     const check = validateWaitlistBody(fields);
     if (!check.ok) return setError(check.message);
 
@@ -51,29 +57,19 @@ export function WaitlistForm({ eventId }: Props) {
     submittingRef.current = false;
     setSubmitting(false);
     if (res.kind === "network") return setError(NETWORK_MESSAGE);
-    if (res.error.error === "EVENT_NOT_SOLD_OUT") {
-      setFreed(true);
-      router.refresh();
-      return;
+    if (res.error.error === "EVENT_NOT_SOLD_OUT") return onNotSoldOut();
+    if (res.error.error === "RATE_LIMITED" && res.retryAfterSeconds) {
+      return setError(`Za dużo prób. Spróbuj ponownie za ${res.retryAfterSeconds} s.`);
     }
     setError(res.error.message);
-  }
-
-  if (freed) {
-    return (
-      <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 p-5 text-emerald-900">
-        <h2 className="text-lg font-semibold">Zwolniło się miejsce — wybierz je</h2>
-        <p className="mt-1 text-sm">Odświeżamy mapę wagonu…</p>
-      </div>
-    );
   }
 
   return (
     <form onSubmit={onSubmit} noValidate className="space-y-4 rounded-xl border border-neutral-200 bg-white p-5">
       <h2 className="text-lg font-semibold">Powiadom mnie, gdy zwolni się miejsce</h2>
       <p className="text-sm text-neutral-600">
-        Zapiszemy Cię na listę oczekujących. Gdy miejsce się zwolni, pierwsza osoba z kolejki dostaje je od razu i mail
-        z linkiem do zapłaty.
+        Zapiszemy Cię na listę oczekujących. Gdy miejsce się zwolni, pierwsza osoba z kolejki dostaje je od razu jako
+        rezerwację i mail z linkiem do zapłaty. Wypisać się możesz w każdej chwili.
       </p>
       {(["customerName", "email"] as const).map((name) => (
         <div key={name}>
@@ -112,7 +108,7 @@ export function WaitlistForm({ eventId }: Props) {
         disabled={submitting}
         className="w-full rounded-lg bg-emerald-700 px-4 py-3 font-semibold text-white transition hover:bg-emerald-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-900 disabled:cursor-wait disabled:opacity-60"
       >
-        {submitting ? "Zapisuję…" : "Powiadom mnie"}
+        {submitting ? "Zapisuję…" : "Powiadom mnie, gdy zwolni się miejsce"}
       </button>
     </form>
   );

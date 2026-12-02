@@ -1,9 +1,12 @@
 "use client";
 // Mapa wagonu z przełącznikiem wagonów i odświeżaniem zajętości (Z13).
+// [E4] Wyprzedany kurs (soldOut, D24): nad mapą „Wszystkie miejsca zajęte” i formularz „Powiadom mnie”,
+// mapa zajętych miejsc dalej widoczna, ale bez klikania. soldOut odświeża się razem z mapą.
 import { usePathname, useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { SeatLegend } from "@/components/events/SeatLegend";
 import { Wagon } from "@/components/events/Wagon";
+import { WaitlistForm } from "@/components/waitlist/WaitlistForm";
 import { formatTime } from "@/lib/format";
 import { countFree } from "@/lib/seats";
 import type { EventDetailsResponse, TrainEvent } from "@/lib/types";
@@ -13,17 +16,21 @@ const REFRESH_INTERVAL_MS = 10_000;
 type Props = {
   event: TrainEvent;
   initialTakenSeats: string[];
+  initialSoldOut: boolean;
   initialWagon: number;
   departed: boolean;
 };
 
 type RefreshState = "idle" | "loading" | "error" | "gone";
 
-export function SeatMap({ event, initialTakenSeats, initialWagon, departed }: Props) {
+export function SeatMap({ event, initialTakenSeats, initialSoldOut, initialWagon, departed }: Props) {
   const router = useRouter();
   const pathname = usePathname();
   const [wagon, setWagon] = useState(initialWagon);
   const [takenSeats, setTakenSeats] = useState(initialTakenSeats);
+  const [soldOut, setSoldOut] = useState(initialSoldOut);
+  // Klient chciał się zapisać, a miejsce właśnie się zwolniło (409 EVENT_NOT_SOLD_OUT).
+  const [freed, setFreed] = useState(false);
   const [refreshState, setRefreshState] = useState<RefreshState>("idle");
   const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
   const inFlight = useRef<AbortController | null>(null);
@@ -45,6 +52,7 @@ export function SeatMap({ event, initialTakenSeats, initialWagon, departed }: Pr
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as EventDetailsResponse;
       setTakenSeats(Array.isArray(data.takenSeats) ? data.takenSeats : []);
+      setSoldOut(data.soldOut === true);
       setUpdatedAt(new Date());
       setRefreshState("idle");
     } catch (err) {
@@ -79,8 +87,11 @@ export function SeatMap({ event, initialTakenSeats, initialWagon, departed }: Pr
     window.history.replaceState(null, "", `${pathname}?wagon=${number}`);
   }
 
+  const waitlistOpen = soldOut && !departed;
+  const locked = departed || waitlistOpen;
+
   function selectSeat(seatId: string) {
-    if (departed || taken.has(seatId)) return;
+    if (locked || taken.has(seatId)) return;
     router.push(`/reserve?eventId=${encodeURIComponent(event._id)}&seatId=${encodeURIComponent(seatId)}`);
   }
 
@@ -94,6 +105,37 @@ export function SeatMap({ event, initialTakenSeats, initialWagon, departed }: Pr
 
   return (
     <div className="space-y-6">
+      {waitlistOpen ? (
+        <div className="space-y-4">
+          <div role="status" className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-amber-900">
+            <p className="font-semibold">Wszystkie miejsca zajęte</p>
+            <p className="mt-1 text-sm">
+              Zapisz się na listę oczekujących — gdy miejsce się zwolni, dostaniesz je jako pierwsza osoba w kolejce.
+            </p>
+          </div>
+          <div className="max-w-xl">
+            <WaitlistForm
+              eventId={event._id}
+              onNotSoldOut={() => {
+                setFreed(true);
+                setSoldOut(false);
+                void refresh();
+              }}
+            />
+          </div>
+        </div>
+      ) : (
+        <>
+          {freed && !departed && (
+            <div role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 p-4 text-emerald-900">
+              <p className="font-semibold">Zwolniło się miejsce — wybierz je</p>
+              <p className="mt-1 text-sm">Nie musisz czekać w kolejce: kliknij wolne miejsce na mapie.</p>
+            </div>
+          )}
+          {!departed && <p className="text-sm text-neutral-600">Wybierz wolne miejsce, żeby je zarezerwować.</p>}
+        </>
+      )}
+
       <div role="tablist" aria-label="Wagony" className="flex flex-wrap gap-2">
         {event.wagons.map((w) => {
           const active = w.number === currentWagon.number;
@@ -140,7 +182,7 @@ export function SeatMap({ event, initialTakenSeats, initialWagon, departed }: Pr
       </div>
 
       <div role="tabpanel" aria-label={`Wagon ${currentWagon.number}`}>
-        <Wagon wagon={currentWagon} taken={taken} disabled={departed} onSelect={selectSeat} />
+        <Wagon wagon={currentWagon} taken={taken} disabled={locked} onSelect={selectSeat} />
       </div>
 
       <SeatLegend />
