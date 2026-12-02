@@ -9,7 +9,7 @@ import {
   validateReservationBody,
 } from "@/lib/validation";
 
-const VALID = { eventId: "ic-1500-2026-12-04", seatId: "2-14", customerName: "Jan Kowalski", email: "jan@example.com" };
+const VALID = { eventId: "ic-1500-2027-06-04", seatId: "2-14", customerName: "Jan Kowalski", email: "jan@example.com" };
 
 /** Poprawny składniowo e-mail o długości dokładnie n znaków (dla n ≈ 200–258; etykiety domeny ≤ 63). */
 function emailOfLength(n: number): string {
@@ -22,7 +22,7 @@ function emailOfLength(n: number): string {
 describe("validateReservationBody", () => {
   it("poprawne body → trim i tylko 4 znane pola", () => {
     const result = validateReservationBody({
-      eventId: "  ic-1500-2026-12-04 ",
+      eventId: "  ic-1500-2027-06-04 ",
       seatId: " 2-14",
       customerName: "  Jan Kowalski  ",
       email: " jan@example.com ",
