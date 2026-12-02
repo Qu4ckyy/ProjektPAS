@@ -1,10 +1,11 @@
-// Mapa wagonu — karta A. Właściciel: Kamil.
+// Mapa wagonu — karta A. Właściciel: Kamil. [E4] Wyprzedany kurs → „Powiadom mnie” zamiast mapy (§5).
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { SeatMap } from "@/components/events/SeatMap";
+import { WaitlistForm } from "@/components/waitlist/WaitlistForm";
 import { getEvent, hasDeparted } from "@/lib/events";
 import { formatDate, formatDuration, formatPrice, formatTime } from "@/lib/format";
-import { getTakenSeats } from "@/lib/reservations";
+import { getEventAvailability } from "@/lib/waitlist";
 
 export const dynamic = "force-dynamic";
 
@@ -18,7 +19,7 @@ export default async function EventPage({ params, searchParams }: Props) {
   const event = await getEvent(id);
   if (!event) notFound();
 
-  const takenSeats = await getTakenSeats(event._id);
+  const { takenSeats, soldOut } = await getEventAvailability(event);
   const departed = hasDeparted(event);
   const requestedWagon = Number(Array.isArray(wagon) ? wagon[0] : wagon);
   const initialWagon = event.wagons.some((w) => w.number === requestedWagon)
@@ -53,9 +54,22 @@ export default async function EventPage({ params, searchParams }: Props) {
         </div>
       )}
 
-      <p className="text-sm text-neutral-600">Wybierz wolne miejsce, żeby je zarezerwować.</p>
-
-      <SeatMap event={event} initialTakenSeats={takenSeats} initialWagon={initialWagon} departed={departed} />
+      {soldOut && !departed ? (
+        <>
+          <div role="status" className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-amber-900">
+            <strong>Wszystkie miejsca zajęte.</strong> Zapisz się na listę oczekujących — dostaniesz miejsce, gdy się
+            zwolni.
+          </div>
+          <div className="mx-auto max-w-xl">
+            <WaitlistForm eventId={event._id} />
+          </div>
+        </>
+      ) : (
+        <>
+          <p className="text-sm text-neutral-600">Wybierz wolne miejsce, żeby je zarezerwować.</p>
+          <SeatMap event={event} initialTakenSeats={takenSeats} initialWagon={initialWagon} departed={departed} />
+        </>
+      )}
     </div>
   );
 }
