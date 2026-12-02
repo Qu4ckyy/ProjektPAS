@@ -1,5 +1,6 @@
 // POST /api/webhooks/resend — CONTRACT.md §3 [E4], D31, Z66, Z67. Właściciel: Mateusz (wyjątek w katalogu Eryka).
-// Bez limitu ruchu. Surowe body — podpis Svix liczy się z dokładnie tych bajtów.
+// Bez limitu ruchu. Surowe body — podpis Svix liczy się z dokładnie tych bajtów. Zły podpis → 400 i nic się
+// nie zmienia (Z66); svix-id już w resend_events → 200 bez zmian (Z67); błąd bazy → 500, Resend ponowi.
 import { NextResponse } from "next/server";
 import { getDb, RESEND_EVENTS_COLLECTION } from "@/lib/db";
 import { jsonError, withErrorHandling } from "@/lib/errors";
