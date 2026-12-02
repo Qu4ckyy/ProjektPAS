@@ -92,6 +92,20 @@ function isSamePerson(holder: Pick<Reservation, "customerName" | "email">, custo
   return holder.customerName === customerName && holder.email.toLowerCase() === email.toLowerCase();
 }
 
+/** D6: miejsce trzyma ważna (albo opłacona) rezerwacja tej samej osoby → ta sama rezerwacja. */
+async function replayOf(
+  reservations: Collection<Reservation>,
+  eventId: string,
+  seatId: string,
+  customerName: string,
+  email: string,
+): Promise<CreateReservationResult | null> {
+  const holder = await reservations.findOne({ eventId, seatId, active: true });
+  if (!holder || !isSamePerson(holder, customerName, email)) return null;
+  if (holder.status !== "paid" && holder.expiresAt <= new Date()) return null;
+  return { ok: true, replay: true, reservationId: holder._id.toHexString(), expiresAt: holder.expiresAt, amount: holder.amount };
+}
+
 /**
  * Rezerwacja miejsca. Input po validateReservationBody (stringi, trim, e-mail małymi literami).
  * Przed podwójną rezerwacją chroni unikalny indeks: przy równoległych żądaniach dokładnie jeden
@@ -108,23 +122,23 @@ export async function createReservation(input: CreateReservationBody): Promise<C
 
   const reservations = await reservationsCollection();
 
-  // [E4] D28: gdy na kurs ktoś czeka, najpierw przesuwamy kolejkę; jeśli nadal ktoś czeka, wolne
-  // miejsce należy do kolejki. Powtórka rezerwacji, którą ta osoba już ma (np. właściciel oferty), jak dotąd.
+  // [E4] D28, Z56: gdy na kurs ktoś czeka, najpierw przesuwamy kolejkę; jeśli nadal ktoś czeka, wolne
+  // miejsce należy do kolejki. Kolejka przed releaseExpired — inaczej obcy POST zamknąłby wygasłą
+  // rezerwację jeszcze w oknie płatności D8 i ominąłby okno D27. Powtórka rezerwacji, którą ta osoba już
+  // ma (D6, np. właściciel oferty), działa jak dotąd — sprawdzana przed kolejką i po jej przesunięciu
+  // (przebieg mógł właśnie dać tej osobie ofertę na to miejsce). Kurs bez kolejki: jedno countWaiting.
   if ((await countWaiting(event._id)) > 0) {
+    const replay = await replayOf(reservations, event._id, seatId, customerName, email);
+    if (replay) return replay;
     await processWaitlist(event._id);
     if ((await countWaiting(event._id)) > 0) {
-      const holder = await reservations.findOne({ eventId: event._id, seatId, active: true });
-      const holds = holder && (holder.status === "paid" || holder.expiresAt > new Date());
-      if (holder && holds && isSamePerson(holder, customerName, email)) {
-        return {
-          ok: true,
-          replay: true,
-          reservationId: holder._id.toHexString(),
-          expiresAt: holder.expiresAt,
-          amount: holder.amount,
-        };
-      }
-      return { ok: false, error: "SEAT_TAKEN", message: WAITLIST_SEAT_TAKEN_MESSAGE };
+      return (
+        (await replayOf(reservations, event._id, seatId, customerName, email)) ?? {
+          ok: false,
+          error: "SEAT_TAKEN",
+          message: WAITLIST_SEAT_TAKEN_MESSAGE,
+        }
+      );
     }
   }
 
