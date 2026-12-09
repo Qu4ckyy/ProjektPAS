@@ -79,10 +79,22 @@ export async function getPartnerEventDetails(id: string): Promise<EventDetailsRe
   return { event, takenSeats, soldOut };
 }
 
+/** Nieopłacone, ważne rezerwacje partnera (API i MCP razem) — po indeksie { partner.id, status, expiresAt }. */
+export async function countPartnerHeld(partnerId: string): Promise<number> {
+  const reservations = await reservationsCollection();
+  return reservations.countDocuments({
+    "partner.id": partnerId,
+    status: "held",
+    active: true,
+    expiresAt: { $gt: new Date() },
+  });
+}
+
 /**
  * Rezerwacja dla partnera (REST: channel "api", MCP: "mcp"). Walidacja jak w publicznym API — MCP nie ma
- * własnych reguł (D40). Pola partnerId / channel / amount z body są ignorowane (Z93).
- * STUB — implementuje Kamil: limit PARTNER_MAX_HELD (D45).
+ * własnych reguł (D40). validateReservationBody zwraca tylko 4 znane pola, więc partnerId / channel / amount
+ * z body są ignorowane (Z93). Limit D45 przed insertem (miękki — przy wyścigu może przejść o kilka), potem
+ * createReservation z Etapu I: blokady miejsc, kolejka D28, TTL i powtórka D6 w obrębie źródła (D37).
  */
 export async function reservePartnerSeat(
   partner: Pick<Partner, "_id">,
@@ -90,18 +102,13 @@ export async function reservePartnerSeat(
   channel: PartnerChannel,
 ): Promise<ReservePartnerSeatResult> {
   const input = validateReservationBody(body);
-  if (!input.ok)
-    return {
-      ok: false,
-      status: 400,
-      code: "VALIDATION_ERROR",
-      message: input.message,
-    };
+  if (!input.ok) return { ok: false, status: 400, code: "VALIDATION_ERROR", message: input.message };
 
-  const result = await createReservation(input.value, {
-    partnerId: partner._id,
-    channel,
-  });
+  if ((await countPartnerHeld(partner._id)) >= PARTNER_MAX_HELD) {
+    return { ok: false, status: 409, code: "PARTNER_HOLD_LIMIT", message: PARTNER_MESSAGES.PARTNER_HOLD_LIMIT };
+  }
+
+  const result = await createReservation(input.value, { partnerId: partner._id, channel });
   if (!result.ok) return failure(result.error, result.message);
   return {
     ok: true,
@@ -142,8 +149,28 @@ export async function getPartnerReservation(
 }
 
 /**
+ * Odczyt po nieudanym przejściu held → paid (D38): brak albo cudza → 404; z asystenta → 409
+ * ASSISTANT_RESERVATION (tę opłaca klient przez link); opłacona → 200 z tym samym kodem; reszta
+ * (expired, active: false, expiresAt ≤ teraz) → 410.
+ */
+function confirmOutcome(
+  doc: Pick<Reservation, "status" | "code" | "partner"> | null,
+  partnerId: string,
+): ConfirmPartnerReservationResult {
+  if (!doc || doc.partner?.id !== partnerId) return failure("RESERVATION_NOT_FOUND");
+  if (doc.partner.channel === "mcp") {
+    return { ok: false, status: 409, code: "ASSISTANT_RESERVATION", message: PARTNER_MESSAGES.ASSISTANT_RESERVATION };
+  }
+  if (doc.status === "paid" && doc.code) return { ok: true, code: doc.code };
+  return failure("RESERVATION_EXPIRED");
+}
+
+/**
  * Sprzedaż przez partnera (D38): jedno atomowe held → paid bez Stripe, punktów i maila z biletem.
- * STUB — implementuje Kamil: na razie każde „nie trafiło” → 404 (bez 200 z tym samym kodem, 409 i 410).
+ * Warunek: ten partner, channel "api", active, expiresAt > teraz (bez okna 10 s — liczy nasz zegar).
+ * Kod biletu z generateCode(); kolizja z unikalnym indeksem → nowy kod (jak acceptPayment).
+ * Równoległe potwierdzenia: wygrywa jedno przejście, reszta czyta ten sam kod. Po wyniku notifyPartner
+ * (karta B) po odpowiedzi — zdarzenie ticket.purchased albo zamknięcie wygasłej rezerwacji.
  */
 export async function confirmPartnerReservation(
   partner: Pick<Partner, "_id">,
@@ -153,9 +180,10 @@ export async function confirmPartnerReservation(
   const reservations = await reservationsCollection();
   const _id = new ObjectId(id);
 
-  for (let attempt = 0; ; attempt++) {
+  let result: ConfirmPartnerReservationResult | null = null;
+  for (let attempt = 0; result === null; attempt++) {
+    const now = new Date();
     try {
-      const now = new Date();
       const paid = await reservations.findOneAndUpdate(
         {
           _id,
@@ -182,13 +210,18 @@ export async function confirmPartnerReservation(
         { returnDocument: "after", projection: { code: 1 } },
       );
       if (paid?.code) {
-        await runAfterResponse("partner:confirm", () => notifyPartner(id));
-        return { ok: true, code: paid.code };
+        result = { ok: true, code: paid.code };
+        break;
       }
-      return failure("RESERVATION_NOT_FOUND");
     } catch (err) {
       // Kolizja kodu z unikalnym indeksem — losujemy nowy.
       if (!isDuplicateKeyError(err) || attempt === MAX_CODE_ATTEMPTS - 1) throw err;
+      continue;
     }
+    const doc = await reservations.findOne({ _id }, { projection: { status: 1, code: 1, partner: 1 } });
+    result = confirmOutcome(doc, partner._id);
+    if (!doc || doc.partner?.id !== partner._id) return result; // Cudza albo nie ma — nic nie zgłaszamy.
   }
+  await runAfterResponse("partner:confirm", () => notifyPartner(id));
+  return result;
 }

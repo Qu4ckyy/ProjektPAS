@@ -1,5 +1,6 @@
 // [E5] Nowy klucz API partnera (CONTRACT.md D34). Właściciel: Kamil (szkielet: Mateusz).
 // Użycie: npm run partner:key -- partner-a "Partner A"   (czyta .env.local; MONGODB_URI decyduje o bazie)
+//         npm run partner:key -- partner-a --disable    (wyłącza partnera: jego klucz dostaje 401, dane zostają)
 // Wypisuje klucz JEDEN raz — w bazie zostaje tylko SHA-256 i 4 ostatnie znaki. Ponowne uruchomienie
 // dla tego samego partnera daje nowy klucz, a stary przestaje działać od razu.
 // Klucza nie wklejaj do repo, czatu z agentem ani logów — przekaż go partnerowi prywatnie.
@@ -13,10 +14,33 @@ config({ path: ".env.local", quiet: true });
 
 const PARTNER_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,39}$/;
 
+/** Wyłączenie partnera (np. wyciekł klucz): klucz od razu dostaje 401 (D34), rezerwacje i webhooki zostają. */
+async function disable(partnerId: string) {
+  const db = await getDb();
+  const result = await db
+    .collection<Partner>(PARTNERS_COLLECTION)
+    .updateOne({ _id: partnerId }, { $set: { active: false, rotatedAt: new Date() } });
+  if (result.matchedCount === 0) {
+    console.error(`Baza: ${db.databaseName} — nie ma partnera ${partnerId}.`);
+    process.exitCode = 1;
+    return;
+  }
+  console.log(`Baza: ${db.databaseName}, partner: ${partnerId} wyłączony — jego klucz dostaje 401. Nowy klucz włącza go z powrotem.`);
+}
+
 async function main() {
   const [partnerId, name] = process.argv.slice(2);
+  if (partnerId && name === "--disable") {
+    if (!PARTNER_ID_PATTERN.test(partnerId)) {
+      console.error("partnerId: małe litery, cyfry, „-”.");
+      process.exitCode = 1;
+      return;
+    }
+    return disable(partnerId);
+  }
   if (!partnerId || !PARTNER_ID_PATTERN.test(partnerId) || !name?.trim()) {
     console.error('Użycie: npm run partner:key -- <partnerId> "<nazwa>"   (partnerId: małe litery, cyfry, „-”)');
+    console.error("        npm run partner:key -- <partnerId> --disable");
     process.exitCode = 1;
     return;
   }

@@ -4,7 +4,8 @@ import { MongoServerError, type Collection } from "mongodb";
 import { getDb } from "@/lib/db";
 
 // [E3] loyalty: saldo i podpowiedź punktów; [E4] waitlist: wspólny dla POST, GET i DELETE listy oczekujących.
-export type RateLimitBucket = "reservations" | "checkout" | "loyalty" | "waitlist";
+// [E5] partner-auth: nieudane uwierzytelnienia partnera z jednego IP (D36) — liczone dopiero po porażce.
+export type RateLimitBucket = "reservations" | "checkout" | "loyalty" | "waitlist" | "partner-auth";
 
 export type RateLimitResult = { ok: true } | { ok: false; retryAfterSeconds: number };
 
@@ -127,4 +128,59 @@ export async function rateLimit(req: Request, bucket: RateLimitBucket): Promise<
 
   if (count <= max) return { ok: true };
   return { ok: false, retryAfterSeconds: Math.max(1, Math.ceil((windowEnd - now) / 1000)) };
+}
+
+// --- [E5] Limit partnera: okno przesuwne na klucz (D36, §2 „Limit partnera”) ---
+
+type SlidingWindowDoc = { _id: string; hits: Date[]; allowed?: boolean; expiresAt: Date };
+
+export type SlidingWindowResult =
+  | { ok: true; limit: number; remaining: number }
+  | { ok: false; limit: number; retryAfterSeconds: number };
+
+/**
+ * Dokładne okno przesuwne: dokument `partner:<id>` w rate_limits z listą znaczników przyjętych żądań.
+ * Jedno atomowe findOneAndUpdate z pipeline'em (upsert): odfiltruj stare hits → jeśli zostało < limit,
+ * dopisz teraz → expiresAt = ostatni hit + okno (TTL sprząta). Odmowa nie dopisuje hitu, więc 429 nie
+ * zużywa miejsca w oknie. Retry-After = do chwili, gdy najstarszy hit wypadnie z okna.
+ * Błąd Mongo → przepuszczamy (fail-open) i console.error, jak w D7.
+ */
+export async function slidingWindowLimit(
+  key: string,
+  limit: number,
+  windowMs: number,
+  now: Date = new Date(),
+): Promise<SlidingWindowResult> {
+  try {
+    const collection = (await getDb()).collection<SlidingWindowDoc>(RATE_LIMITS_COLLECTION);
+    await ensureTtlIndexOnce(collection as unknown as Collection<RateLimitDoc>);
+    const windowStart = new Date(now.getTime() - windowMs);
+    const update = [
+      {
+        $set: {
+          hits: { $filter: { input: { $ifNull: ["$hits", []] }, as: "hit", cond: { $gt: ["$$hit", windowStart] } } },
+        },
+      },
+      { $set: { allowed: { $lt: [{ $size: "$hits" }, limit] } } },
+      { $set: { hits: { $cond: ["$allowed", { $concatArrays: ["$hits", [now]] }, "$hits"] } } },
+      { $set: { expiresAt: { $add: [{ $max: "$hits" }, windowMs] } } },
+    ];
+    let doc: SlidingWindowDoc | null = null;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        doc = await collection.findOneAndUpdate({ _id: key }, update, { upsert: true, returnDocument: "after" });
+        break;
+      } catch (err) {
+        // Dwa pierwsze żądania naraz: jeden upsert wygrywa, drugi dostaje E11000 — jeszcze raz.
+        if (attempt > 0 || !(err instanceof MongoServerError) || err.code !== 11000) throw err;
+      }
+    }
+    const hits = doc?.hits ?? [];
+    if (doc?.allowed !== false) return { ok: true, limit, remaining: Math.max(0, limit - hits.length) };
+    const oldest = Math.min(...hits.map((hit) => hit.getTime()));
+    return { ok: false, limit, retryAfterSeconds: Math.max(1, Math.ceil((oldest + windowMs - now.getTime()) / 1000)) };
+  } catch (err) {
+    console.error(`[rateLimit] Nie udało się policzyć żądania (${key}) — przepuszczam:`, err);
+    return { ok: true, limit, remaining: limit };
+  }
 }
