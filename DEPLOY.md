@@ -1,6 +1,6 @@
-# DEPLOY.md — wdrożenie Etapu III (Vercel + MongoDB Atlas + Stripe + Voucherify + Resend)
+# DEPLOY.md — wdrożenie Etapu IV (Vercel + MongoDB Atlas + Stripe + Voucherify + Resend + cron-job.org)
 
-Checklista lidera. Odhaczaj po kolei. Atlas, Vercel i Stripe są skonfigurowane z Etapów I–II — w Etapie III dochodzą punkty (Voucherify), mail z biletem (Resend) i dzienny cron.
+Checklista lidera. Odhaczaj po kolei. Atlas, Vercel, Stripe, Voucherify i Resend są skonfigurowane z Etapów I–III — w Etapie IV dochodzą lista oczekujących (nowe kursy i `waitlist-test`), webhook Resend i zegar co minutę na cron-job.org. **Kroki Etapu IV: §2c, §2d, §3a, §4a, §5a, §6b.**
 
 ## 1. Kod
 
@@ -40,6 +40,42 @@ npm test          # MONGODB_URI w .env.local; testy same używają bazy pociag_t
 - Status maili: Resend → **Emails** (klucz „Sending access” nie czyta maili przez API).
 - [x] Sprawdzone 10 listopada 2026: wysyłka na `delivered+test@` i `bounced+test@` przyjęta za pierwszym razem, drugie wywołanie nic nie wysyła (Idempotency-Key).
 
+## 2c. Resend — webhook odbić (Etap IV) — [E4]
+
+- [ ] Resend → **Webhooks → Add endpoint**:
+  - URL: `https://projekt-pas.vercel.app/api/webhooks/resend` (pełna ścieżka — w Etapie III Stripe dostawał stronę główną i pokazywał 0% błędów, a do kodu nie trafiało nic),
+  - zdarzenia: **`email.bounced`** i **`email.failed`** (inne i tak ignorujemy),
+  - po zapisaniu: **Signing secret** `whsec_…` → do Vercela jako `RESEND_WEBHOOK_SECRET` (§3a), a Kamilowi i Erykowi prywatnie (do testów lokalnych).
+- [ ] Po redeployu: sprawdzenie bez podpisu (musi być `400`, nic się nie zmienia):
+
+  ```bash
+  curl -i -X POST https://projekt-pas.vercel.app/api/webhooks/resend -d '{"type":"email.bounced"}'
+  # → 400 {"error":"INVALID_SIGNATURE",…}
+  ```
+
+- [ ] Resend → Webhooks → endpoint → zakładka zdarzeń: po teście ręcznym (§6b) `email.bounced` z odpowiedzią **200**.
+- Budżet Resend: **100 maili dziennie** na zespół i CEO (bilety + oferty). Atak wysyła najwyżej 6 ofert na przebieg (`--slow`: 4, szybki: 0).
+
+## 2d. cron-job.org — zegar listy oczekujących (Etap IV) — [E4]
+
+Vercel Cron na darmowym planie działa najwyżej raz dziennie, a oferta wygasa po 2 minutach — bez zegara kolejka ruszałaby tylko, gdy ktoś odświeży stronę (Z69).
+
+- [ ] Darmowe konto na [cron-job.org](https://cron-job.org) (konto lidera).
+- [ ] **Create cronjob**:
+  - URL: `https://projekt-pas.vercel.app/api/cron/waitlist`,
+  - harmonogram: **co minutę** (Every minute),
+  - Advanced → **Headers**: `Authorization` = `Bearer <CRON_SECRET>` (ta sama wartość co na Vercelu, z §3),
+  - metoda `GET`, timeout domyślny, powiadomienia o błędach na mail lidera.
+- [ ] Po kilku minutach: zadanie → **History** — odpowiedzi **200** z treścią `{"events":…,"offered":…,"missed":…,"emails":…}`. `401` = zły nagłówek albo inny `CRON_SECRET`.
+- [ ] Sprawdzenie bez sekretu:
+
+  ```bash
+  curl -i https://projekt-pas.vercel.app/api/cron/waitlist                                   # → 401
+  curl -s -H "Authorization: Bearer $CRON_SECRET" https://projekt-pas.vercel.app/api/cron/waitlist  # → 200
+  ```
+
+- Zapas: `vercel.json` ma też `/api/cron/waitlist` raz dziennie (05:00 UTC). Gdy cron-job.org padnie, kolejka dalej rusza przy każdym odczycie kursu, kolejki i przy rezerwacji (D26).
+
 ## 3. Vercel — zmienne środowiskowe (Production)
 
 | Zmienna | Wartość |
@@ -61,12 +97,20 @@ npm test          # MONGODB_URI w .env.local; testy same używają bazy pociag_t
 | **[E3]** `MAIL_FROM` | `Konduktor <onboarding@resend.dev>` |
 | **[E3]** `CRON_SECRET` | losowy, np. `openssl rand -hex 32` |
 | **[E3]** `LOYALTY_PROVIDER` / `MAIL_PROVIDER` | nie ustawiaj — na produkcji kod i tak używa `voucherify` i `resend` (D21) |
+| **[E4]** `RESEND_WEBHOOK_SECRET` | `whsec_…` z endpointu w Resend → Webhooks (§2c) |
 
 - [ ] Po zmianie zmiennych: **Deployments → … → Redeploy** (zmienne wchodzą dopiero w nowym deployu).
 - [ ] Region funkcji `fra1` (bez zmian od Etapu I).
 - Braki widać od razu: brak `APP_URL` albo klucza → „Zapłać” daje 503 i log `[checkout]`; brak `STRIPE_WEBHOOK_SECRET` → webhook daje 400 i log `[webhook]` (Stripe ponawia przez 3 dni, więc po poprawce płatności się dociągną).
 - **[E3]** Brak albo zły klucz Voucherify → `GET /api/loyalty` i płatność z punktami dają `503 LOYALTY_UNAVAILABLE`, log `[voucherify] Brak konfiguracji` albo `HTTP 401`; płatność bez punktów działa. Brak `RESEND_API_KEY` → bilet jest, mail „failed”, log `[mail]`.
 - [ ] **[E3] Cron:** po redeployu Settings → **Cron Jobs** pokazuje `/api/cron/settle` (codziennie 04:00 UTC). Sprawdzenie bez sekretu: `curl -i https://<adres>.vercel.app/api/cron/settle` → `401`.
+
+### 3a. Etap IV na Vercelu — [E4]
+
+- [ ] Dodaj `RESEND_WEBHOOK_SECRET` (§2c). Brak sekretu → webhook Resend zawsze `400` i log `[resend-webhook] Brak RESEND_WEBHOOK_SECRET`; oferty z odbitym mailem wygasają wtedy dopiero po TTL zamiast od razu.
+- [ ] `APP_URL` musi być ustawiony — bez niego mail z ofertą nie wychodzi (`offerEmail: failed`, log `[mail] … brak APP_URL`), bo link do zapłaty byłby pusty.
+- [ ] **Redeploy**, potem Settings → **Cron Jobs**: `/api/cron/settle` (04:00 UTC) i **`/api/cron/waitlist` (05:00 UTC)**.
+- [ ] `RESERVATION_TTL_SECONDS=120` — oferta z kolejki trwa tyle samo co zwykła rezerwacja (D25).
 
 ## 4. Dane
 
@@ -79,6 +123,19 @@ MONGODB_DB=pociag npm run reset -- --yes --prod
 - `reset` czyści `reservations`, `stripe_events`, `rate_limits` i **[E3]** `loyalty_members` (pamięć podręczna punktów) przez `deleteMany` (indeksy zostają). **Salda w Voucherify zostają** — atak i tak używa za każdym razem nowych e-maili.
 - **[E3]** Skrypt ostrzega o rezerwacjach z pobranymi punktami bez zwrotu: po resecie te punkty nie wrócą same. Najpierw `curl -H "Authorization: Bearer $CRON_SECRET" https://<adres>.vercel.app/api/cron/settle`, potem reset.
 - **Nie resetuj, gdy ktoś jest w trakcie płatności**: płatność za rezerwację, której nie ma już w bazie, nie dostaje automatycznego zwrotu. Skrypt ostrzega o otwartych sesjach Stripe; zwrot zrobisz wtedy ręcznie w panelu Stripe (Payments → Refund).
+
+### 4a. Dane Etapu IV — [E4]
+
+Kursy przechodzą na czerwiec 2027 (D32): grudniowe odjeżdżają 4–5 grudnia 2026, a potem każda rezerwacja dostałaby `409 EVENT_DEPARTED`.
+
+```bash
+MONGODB_DB=pociag npm run seed      # 4 kursy: ic-1500-2027-06-04, eip-5300-2027-06-04, tlk-3820-2027-06-05, waitlist-test
+MONGODB_DB=pociag npm run reset -- --yes --prod
+```
+
+- [ ] `seed` wypisuje usunięte stare kursy (`ic-1500-2026-12-04: usunięty …`). Rezerwacje na stare kursy zostają w bazie, ale strona ich kursu daje 404 — po teście CEO Etapu III nie są potrzebne; `reset` je czyści.
+- [ ] `reset` czyści też `waitlist`, `waitlist_state` i `resend_events` i **ostrzega o ofertach w trakcie** (ktoś dostał mail z linkiem do zapłaty) — wtedy poczekaj TTL.
+- [ ] Sprawdzenie: `curl -s https://projekt-pas.vercel.app/api/events/waitlist-test` → `seats: ["1-1","1-2"]`, `takenSeats: []`, `soldOut: false`.
 
 ## 5. Atak
 
@@ -97,6 +154,24 @@ node scripts/attack.mjs https://<adres>.vercel.app --skip-loyalty
 - **[E3]** Każdy przebieg używa nowych klientów `delivered+atk-<przebieg>-<n>@resend.dev` (1000 punktów na start), więc wyniki nie zależą od poprzednich przebiegów.
 
 - [ ] Same PASS. Na produkcji B5 dodatkowo sprawdza, że podrobiony `x-forwarded-for` NIE omija limitu.
+
+### 5a. Atak Etapu IV (lista oczekujących) — [E4]
+
+```bash
+# Lokalnie (serwer z RESEND_WEBHOOK_SECRET=<ten sam sekret>; MAIL_PROVIDER=log nic nie odbija, więc odbicie podpisuje skrypt):
+node scripts/attack.mjs http://localhost:3000 --slow --webhook-secret whsec_dowolny_lokalny --resend-webhook-secret whsec_<base64>
+
+# Na produkcji — po §2c, §2d, §3a i §4a:
+node scripts/attack.mjs https://projekt-pas.vercel.app
+node scripts/attack.mjs https://projekt-pas.vercel.app --slow --skip-b5
+```
+
+- Sekcja „Lista oczekujących” działa tylko na **wolnym** `waitlist-test` (oba miejsca wolne, nikt nie czeka). Inaczej wypisuje `SKIP … zrób reset albo poczekaj TTL` i ją pomija — szybki przebieg zostawia dwie nieopłacone rezerwacje `waitlist-test` na czas TTL, więc **między przebiegami odczekaj 2 minuty**.
+- Szybki przebieg: walidacja zapisu, złe id → 404, `soldOut`, 5 równoległych zapisów tego samego e-maila (różna wielkość liter) → jeden zapis (Z60), pozycje 1, 2, 3 (Z58), odpowiedź bez e-maila i imienia (Z62), wypisanie, webhook Resend bez podpisu / sfałszowany → 400 (Z66), `/api/cron/waitlist` bez sekretu → 401. **Zero maili z ofertą.**
+- `--slow`: po TTL + 15 s oferty dla osób 1 i 3 (Z64), obcy na zwolnione miejsce → `409` z komunikatem kolejki (Z56), 5× równolegle GET → jedna oferta na osobę (Z57), wypisanie z ofertą → rezerwacja zamknięta i miejsce dla następnej osoby (Z63), `bounced+atk-…@resend.dev` z ofertą → `missed` (webhook Resend, Z65; skrypt wypisuje czas) i oferta dla następnej. **4 maile z ofertą** (budżet 6, skrypt sprawdza i wypisuje liczbę).
+- Na koniec skrypt wypisuje wszystkie swoje zapisy (`DELETE`). Za miejsce `waitlist-test` **nigdy nie płaci** — opłacone miejsce nie wraca do puli.
+
+Wynik lokalny Etapu IV (2 grudnia 2026, `next start`, MongoDB 7 w Dockerze, TTL 20 s, `MAIL_PROVIDER=log`, `LOYALTY_PROVIDER=memory`, **bez klucza Stripe**): sekcja listy oczekujących **30/30 PASS** z `--slow --resend-webhook-secret` (odbity mail → `missed` po 2,1 s, 4 maile z ofertą, każdy w logu dokładnie raz) i 33/33 PASS w szybkim przebiegu z B5. Cały przebieg 105/115 — wszystkie 10 FAIL to scenariusze płatności Etapów II–III (`checkout` → 503 i webhook Stripe → 500 bez `STRIPE_SECRET_KEY` na tej maszynie: C1, C2, Z27, Z38, D16, Z53, Z39, Z12). **Do powtórzenia z kluczem `sk_test_` i na produkcji.**
 - [ ] B5 „drugi klient z innej sieci”: w trakcie ataku zarezerwuj miejsce z telefonu na LTE — ma przejść.
 - [ ] Po ataku: `reset` (atak zajmuje do 40 miejsc na czas TTL i kupuje kilka lokalnie).
 
@@ -140,11 +215,29 @@ Test ręczny 26 listopada 2026. Wyszły przy nim dwa błędy konfiguracji, oba p
 - **Na Vercelu brakowało `RESEND_API_KEY`** → mail „failed”, bilet działał (D19).
 - Wszystkie testy ręczne Etapu III zrobione.
 
+## 6b. Test listy oczekujących (ręcznie, na produkcji) — [E4]
+
+Robi lider po §2c, §2d, §3a i §4a. **Nikt nie odświeża stron w trakcie** — kolejkę ma przesuwać zegar (Z69). Godziny zapisuj z historii cron-job.org i z Resend → Emails.
+
+| # | Krok | Oczekiwane | Wynik |
+|---|---|---|---|
+| 1 | `/events/waitlist-test` → zarezerwuj `1-1` (`delivered+zajety1@resend.dev`) i `1-2` (`delivered+zajety2@resend.dev`), **nie płać** | strona kursu: „Wszystkie miejsca zajęte” i formularz „Powiadom mnie” nad mapą | |
+| 2 | „Powiadom mnie”: `delivered+kolejka1@resend.dev`, potem `bounced+kolejka@resend.dev`, potem `delivered+kolejka2@resend.dev` (każdy w osobnej karcie) | strony `/waitlist/<id>`: „1.”, „2.”, „3.” w kolejce | |
+| 3 | Ten sam e-mail co w 2 (wielkimi literami) w nowej karcie | ten sam adres `/waitlist/<id>` co wcześniej (Z60) | |
+| 4 | Czekaj 2–3 min, **nic nie odświeżaj** | cron-job.org → History: 200; Resend → Emails: mail z ofertą dla `kolejka1` i dla `bounced+kolejka` (dwa miejsca, dwie pierwsze osoby) | |
+| 5 | Resend: mail do `bounced+kolejka` → status **Bounced**; Webhooks → `email.bounced` → 200 | w ciągu minuty strona kolejki `bounced+kolejka`: „Oferta przepadła”; Resend: mail z ofertą dla `kolejka2` | |
+| 6 | Strona kolejki `kolejka1` → „Przejdź do płatności” → baner „Miejsce z listy oczekujących — czeka na Ciebie do HH:MM” → „Użyj wszystkich” → `4242…` | bilet „kartą 19,00 zł · punktami 1000 pkt · +190 pkt”; strona kolejki `kolejka1`: „Kupiłeś bilet” | |
+| 7 | `kolejka2` **nie płaci**, czekaj TTL + 1 min | strona kolejki `kolejka2`: „Oferta przepadła”; `GET /api/events/waitlist-test` → `soldOut: false`, `takenSeats: ["1-1"]` (opłacone miejsce `kolejka1` zostaje) | |
+| 8 | Nowy zapis po wypisaniu: jeszcze raz zajmij wolne miejsce, zapisz `delivered+kolejka3@resend.dev`, „Wypisz mnie” → potwierdź | „Wypisałeś się”, `soldOut` wraca do stanu z samych rezerwacji | |
+| 9 | Po teście: `MONGODB_DB=pociag npm run reset -- --yes --prod` | `waitlist-test` znów wolny (opłacone miejsce z kroku 6 inaczej zostałoby zajęte na zawsze) | |
+
+Budżet: test zużywa ~5 maili Resend (3 oferty, 1 odbicie, 1 bilet) i ~9 wywołań Voucherify (nowy klient z punktami).
+
 ## 7. Kontrakt CEO — curl-e do skopiowania
 
 ```bash
 B=https://<adres>.vercel.app
-E=ic-1500-2026-12-04
+E=ic-1500-2027-06-04
 
 curl -s $B/api/events                      # kursy z price (grosze)
 curl -s $B/api/events/$E                   # { event, takenSeats }
@@ -161,6 +254,15 @@ curl -s -X POST $B/api/reservations/<reservationId>/checkout -H 'content-type: a
 # → 200 { url, pointsUsed: 1000, cardAmount: 7900 }; inna liczba potem → 409 POINTS_LOCKED
 curl -s $B/api/reservations/<reservationId>/points         # → { balance, maxPoints, pointsUsed, locked }
 curl -s -i $B/api/cron/settle                               # → 401 bez sekretu
+# [E4] lista oczekujących (waitlist-test: dwa miejsca — najpierw zajmij oba)
+curl -s $B/api/events/waitlist-test                         # → { event, takenSeats, soldOut }
+curl -s -X POST $B/api/events/waitlist-test/waitlist -H 'content-type: application/json' \
+  -d '{"customerName":"Ola Kolejkowa","email":"delivered+ola@resend.dev"}'
+# → 201 { waitlistId, position } (wolne miejsca → 409 EVENT_NOT_SOLD_OUT; ten sam e-mail → 200 i ten sam waitlistId)
+curl -s $B/api/waitlist/<waitlistId>                        # → { waitlistId, eventId, status, position, reservationId?, offerExpiresAt? }
+curl -s -X DELETE $B/api/waitlist/<waitlistId>              # → status left (po zakupie 409 ALREADY_PAID)
+curl -s -i $B/api/cron/waitlist                             # → 401 bez sekretu
+curl -s -i -X POST $B/api/webhooks/resend -d '{}'           # → 400 INVALID_SIGNATURE
 ```
 
 ## Znane zachowania (świadome)
@@ -173,3 +275,6 @@ curl -s -i $B/api/cron/settle                               # → 401 bez sekret
 - **[E3]** Zwrot punktów rusza 30 s po wygaśnięciu (zapas na płatność potwierdzoną w ostatniej chwili, D8) — przy odczycie rezerwacji, odczycie salda tego e-maila, w webhooku spóźnionej płatności i raz dziennie w cronie.
 - **[E3]** Punkty za zakup dochodzą po odpowiedzi (`after()`), zwykle w ciągu sekundy; `pointsEarned` jest w API od razu.
 - **[E3]** `GET /api/loyalty` pozwala sprawdzić saldo dowolnego e-maila (wymóg PDF) — świadomie, odpowiedź ma tylko `email` i `points` (Z49).
+- **[E4]** Miejsce po wygasłej rezerwacji trafia do kolejki 10 s po `expiresAt` (D27 — okno na spóźnioną płatność), a do pierwszego odczytu albo przebiegu zegara (najwyżej minuta). Oferta trwa tyle co rezerwacja (TTL), najpóźniej do odjazdu.
+- **[E4]** Strona kolejki przy `missed` mówi jednym zdaniem „nie zdążyłeś zapłacić albo mail nie doszedł” — odpowiedź API nie ma powodu (`missedReason` jest tylko w bazie).
+- **[E4]** Poprawny, ale cudzy adres e-mail na liście trzyma ofertę do końca TTL — tak samo jak zwykła rezerwacja z Etapu I (świadome ryzyko Z61). Odbity adres (`bounced@…`) oddaje miejsce od razu.
