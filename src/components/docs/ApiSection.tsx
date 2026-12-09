@@ -53,6 +53,23 @@ export function ApiSection({ baseUrl }: { baseUrl: string }) {
       </p>
       <CodeBlock language="bash" code={`export PARTNER_KEY=knd_test_…   # Twój klucz — tylko po stronie serwera`} />
 
+      <h3 className="pt-2 text-base font-semibold text-neutral-900">Szybki start — sprzedaż biletu w 4 krokach</h3>
+      <ol className="list-decimal space-y-1 pl-5">
+        <li>
+          <code>GET /events</code> — wybierz kurs, a potem <code>GET /events/:id</code> — wolne miejsca to te spoza{" "}
+          <code>takenSeats</code> (gdy <code>soldOut: false</code>).
+        </li>
+        <li>
+          <code>POST /reservations</code> z <code>Idempotency-Key</code> (np. numer zamówienia) — dostajesz{" "}
+          <code>reservationId</code> i <code>expiresAt</code>. Miejsce czeka na Ciebie do tej chwili.
+        </li>
+        <li>Klient płaci u Ciebie.</li>
+        <li>
+          <code>POST /reservations/:id/confirm</code> przed <code>expiresAt</code> — dostajesz kod biletu i przekazujesz go
+          klientowi. Stan zawsze sprawdzisz przez <code>GET /reservations/:id</code>.
+        </li>
+      </ol>
+
       <h3 className="pt-2 text-base font-semibold text-neutral-900">Uwierzytelnienie</h3>
       <p>
         Klucz działa <strong>tylko</strong> w nagłówku <code>Authorization: Bearer &lt;klucz&gt;</code> (jedna spacja).
