@@ -181,8 +181,7 @@ describe("połączenie (D44, Z91)", () => {
     expect(byName.reserve_seat.annotations?.readOnlyHint).toBe(false);
   });
 
-  // Włącz po merge'u karty A (K5): partnerRateLimit w szkielecie zawsze przepuszcza.
-  it.skip("limit wspólny z REST: 30 żądań REST + 31 MCP → 61. ma 429", async () => {
+  it("limit wspólny z REST: 30 żądań REST + 31 MCP → 61. ma 429", async () => {
     for (let i = 0; i < 30; i++) expect((await partnerCall(partnerEventsRoute, { key: keyA })).status).toBe(200);
     for (let i = 0; i < 30; i++) expect((await mcpCall(mcpPost, keyA, "tools/list")).status).toBe(200);
     const blocked = await mcpCall(mcpPost, keyA, "tools/list");
@@ -407,8 +406,7 @@ describe("reserve_seat (D37, D40, Z93)", () => {
     spy.mockRestore();
   });
 
-  // Włącz po merge'u karty A (K5): limit D45 dopisuje Kamil.
-  it.skip("31. nieopłacona rezerwacja partnera → PARTNER_HOLD_LIMIT", async () => {
+  it("31. nieopłacona rezerwacja partnera → PARTNER_HOLD_LIMIT", async () => {
     for (let i = 1; i <= 30; i++)
       await okTool(keyA, "reserve_seat", validBody({ seatId: `${i <= 20 ? 1 : 2}-${((i - 1) % 20) + 1}` }));
     expect(await toolError(keyA, "reserve_seat", validBody({ eventId: KRAKOW._id, seatId: "1-1" }))).toMatchObject({
@@ -450,8 +448,7 @@ describe("get_reservation", () => {
     }
   });
 
-  // Włącz po merge'u karty A (K5): w szkielecie confirm odmawia 404, Kamil dopisuje 409 ASSISTANT_RESERVATION.
-  it.skip("confirm partnera na rezerwacji z MCP → 409 ASSISTANT_RESERVATION", async () => {
+  it("confirm partnera na rezerwacji z MCP → 409 ASSISTANT_RESERVATION", async () => {
     const { reservationId } = await okTool<ReserveResult>(keyA, "reserve_seat", validBody({ seatId: "2-10" }));
     const res = await partnerCall(confirmRoute, { key: keyA, method: "POST", params: { id: reservationId } });
     expect(res.status).toBe(409);
