@@ -295,6 +295,44 @@ export function ApiSection({ baseUrl }: { baseUrl: string }) {
         code={`{"error":{"code":"IDEMPOTENCY_KEY_REUSED","message":"Ten Idempotency-Key był już użyty z inną treścią żądania."}}`}
       />
 
+      <h3 className="border-t border-neutral-200 pt-5 text-base font-semibold text-neutral-900">
+        Co robić po błędzie
+      </h3>
+      <ul className="list-disc space-y-1 pl-5">
+        <li>
+          <strong>Timeout albo błąd sieci przy rezerwacji</strong> — ponów z tym samym <code>Idempotency-Key</code> i tym
+          samym body. Nie powstanie druga rezerwacja.
+        </li>
+        <li>
+          <strong>Timeout przy potwierdzeniu</strong> — po prostu ponów <code>confirm</code>: opłacona rezerwacja zwraca ten
+          sam kod.
+        </li>
+        <li>
+          <strong>
+            <code>429</code>
+          </strong>{" "}
+          — odczekaj <code>Retry-After</code> sekund. <code>409 IDEMPOTENCY_IN_PROGRESS</code> — ponów po 1 s.
+        </li>
+        <li>
+          <strong>
+            <code>5xx</code>
+          </strong>{" "}
+          — ponów później (najlepiej z tym samym <code>Idempotency-Key</code>).
+        </li>
+        <li>
+          <strong>
+            <code>409 SEAT_TAKEN</code>, <code>410</code>, <code>400</code>
+          </strong>{" "}
+          — nie ponawiaj tego samego; wybierz inne miejsce, załóż nową rezerwację albo popraw dane.
+        </li>
+        <li>
+          <strong>
+            <code>409 PARTNER_HOLD_LIMIT</code>
+          </strong>{" "}
+          — potwierdź rezerwacje, za które klienci zapłacili, albo poczekaj, aż nieopłacone wygasną.
+        </li>
+      </ul>
+
       <h3 className="border-t border-neutral-200 pt-5 text-base font-semibold text-neutral-900">Nieznany endpoint</h3>
       <CodeBlock
         title="404 Not Found"
