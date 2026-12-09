@@ -19,7 +19,8 @@ export type CreateCheckoutResult =
         | "ALREADY_PAID"
         | "PAYMENT_UNAVAILABLE"
         | "LOYALTY_BUSY"
-        | "LOYALTY_UNAVAILABLE";
+        | "LOYALTY_UNAVAILABLE"
+        | "PARTNER_RESERVATION";
     }
   | { ok: false; error: "POINTS_OVER_LIMIT"; maxPoints: number }
   | { ok: false; error: "POINTS_LOCKED"; pointsUsed: number }
@@ -126,6 +127,9 @@ function hasSession(reservation: Reservation): reservation is Reservation & { pa
 export async function createCheckout(reservationId: string, points?: number): Promise<CreateCheckoutResult> {
   const candidate = await getCheckoutCandidate(reservationId);
   if (!candidate.ok) return candidate;
+  // [E5] D38: sprzedaż z API partnera opłaca partner (confirm) — bez Stripe i Voucherify. Rezerwacje
+  // asystenta (channel "mcp") płaci klient przez link, więc przechodzą dalej jak zwykłe.
+  if (candidate.reservation.partner?.channel === "api") return { ok: false, error: "PARTNER_RESERVATION" };
   const { event } = candidate;
   let { reservation } = candidate;
   const used = reservation.pointsUsed ?? 0;

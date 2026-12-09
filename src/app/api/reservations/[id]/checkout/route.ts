@@ -82,6 +82,8 @@ export const POST = withErrorHandling(
           return jsonError(409, "INSUFFICIENT_POINTS", `Masz za mało punktów: ${formatPoints(result.balance)}.`, {
             balance: result.balance,
           });
+        case "PARTNER_RESERVATION":
+          return jsonError(409, "PARTNER_RESERVATION", "Tę rezerwację opłaca partner, u którego została złożona.");
         case "POINTS_LOCKED":
           return jsonError(
             409,
