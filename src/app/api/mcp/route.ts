@@ -44,4 +44,7 @@ async function handler(req: Request): Promise<Response> {
   }
 }
 
+// GET i DELETE (strumień SSE i zamykanie sesji w transporcie 2025) — serwer jest bezstanowy, więc mcp-handler
+// odpowiada na nie 405 z błędem JSON-RPC (po kluczu i limicie, jak każde żądanie). Zepsuty JSON → -32700,
+// nie-JSON-RPC → -32600, nieznane narzędzie → -32602; nic z tego nie jest 500 (Z91).
 export { handler as GET, handler as POST, handler as DELETE };
