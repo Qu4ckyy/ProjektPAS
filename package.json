@@ -10,14 +10,18 @@
     "seed": "tsx scripts/seed.ts",
     "test": "vitest run --passWithNoTests",
     "attack": "node scripts/attack.mjs",
-    "reset": "tsx scripts/reset.ts"
+    "reset": "tsx scripts/reset.ts",
+    "partner:key": "tsx scripts/partner-keys.ts"
   },
   "dependencies": {
+    "@modelcontextprotocol/server": "^2.5.0",
+    "mcp-handler": "^2.5.0",
     "mongodb": "^6.21.0",
     "next": "15.5.28",
     "react": "19.1.0",
     "react-dom": "19.1.0",
-    "stripe": "^23.1.0"
+    "stripe": "^23.1.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@eslint/eslintrc": "^3",

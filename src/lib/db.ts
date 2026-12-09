@@ -50,6 +50,12 @@ export const LOYALTY_MEMBERS_COLLECTION = "loyalty_members";
 export const WAITLIST_COLLECTION = "waitlist";
 export const WAITLIST_STATE_COLLECTION = "waitlist_state";
 export const RESEND_EVENTS_COLLECTION = "resend_events";
+/** [E5] Partnerzy, idempotencja, webhooki, outbox zdarzeń i dostawy (§2). */
+export const PARTNERS_COLLECTION = "partners";
+export const PARTNER_IDEMPOTENCY_COLLECTION = "partner_idempotency";
+export const PARTNER_WEBHOOKS_COLLECTION = "partner_webhooks";
+export const PARTNER_EVENTS_COLLECTION = "partner_events";
+export const WEBHOOK_DELIVERIES_COLLECTION = "webhook_deliveries";
 
 /** E11000: naruszenie unikalnego indeksu. */
 export function isDuplicateKeyError(err: unknown): boolean {
@@ -98,6 +104,12 @@ export async function ensureIndexes(db: Db): Promise<void> {
       name: "ticket_email_resend_id",
       partialFilterExpression: { "ticketEmail.resendId": { $type: "string" } },
     },
+    // [E5] Limit nieopłaconych rezerwacji partnera (D45), zegar zdarzeń (D41) i rozliczenie miesięczne.
+    {
+      key: { "partner.id": 1, status: 1, expiresAt: 1 },
+      name: "partner_status_expires",
+      partialFilterExpression: { "partner.id": { $type: "string" } },
+    },
   ]);
 
   // [E4] Lista oczekujących (§2).
@@ -125,6 +137,24 @@ export async function ensureIndexes(db: Db): Promise<void> {
 
   // [E4] Odbicie, które przyszło przed zapisaniem resendId (unmatched, Z67).
   await db.collection(RESEND_EVENTS_COLLECTION).createIndexes([{ key: { emailId: 1 }, name: "email_id" }]);
+
+  // [E5] Partnerzy (§2). Uwierzytelnienie szuka partnera po hashu klucza (D34).
+  await db.collection(PARTNERS_COLLECTION).createIndexes([{ key: { keyHash: 1 }, name: "uniq_key_hash", unique: true }]);
+  // [E5] Idempotency-Key ważny 24 h (D39) — Mongo sam usuwa wpisy po expiresAt.
+  await db
+    .collection(PARTNER_IDEMPOTENCY_COLLECTION)
+    .createIndexes([{ key: { expiresAt: 1 }, name: "ttl_expires", expireAfterSeconds: 0 }]);
+  // [E5] Aktywne webhooki partnera (limit 5, D43; dostawy dla nowego zdarzenia).
+  await db.collection(PARTNER_WEBHOOKS_COLLECTION).createIndexes([{ key: { partnerId: 1, active: 1 }, name: "partner_active" }]);
+  // [E5] Każde zdarzenie rezerwacji najwyżej raz (D41, Z84).
+  await db
+    .collection(PARTNER_EVENTS_COLLECTION)
+    .createIndexes([{ key: { reservationId: 1, type: 1 }, name: "uniq_reservation_type", unique: true }]);
+  // [E5] Jedna dostawa zdarzenia na webhook; zegar szuka dostaw do wysłania (D42).
+  await db.collection(WEBHOOK_DELIVERIES_COLLECTION).createIndexes([
+    { key: { eventId: 1, webhookId: 1 }, name: "uniq_event_webhook", unique: true },
+    { key: { status: 1, nextAttemptAt: 1 }, name: "status_next_attempt" },
+  ]);
 
   // loyalty_members i waitlist_state: wystarczy unikalne _id (e-mail / eventId).
 }

@@ -170,75 +170,89 @@ export function HoldView({ reservation, receivedAt, onExpired, onNotFound, onAlr
 
       <TripSummary event={reservation.event} seatId={reservation.seatId} />
 
-      <div className="rounded-xl border border-neutral-200 bg-white p-5">
-        <p className="text-sm text-neutral-600">
-          Rezerwacja na: <strong className="text-neutral-900">{reservation.customerName}</strong>
-        </p>
-        <p className="mt-1 text-sm text-neutral-600">
-          Do zapłaty: <strong className="text-neutral-900">{formatPrice(toPay)}</strong>
-          {points > 0 && <> (w tym {formatPoints(points)} = {formatPrice(points)} punktami)</>}. Płatność obsługuje
-          Stripe — bilet z kodem dostaniesz zaraz po potwierdzeniu płatności.
-        </p>
-
-        {hint.kind === "loading" && lockedPoints === null && (
-          <p role="status" className="mt-4 text-sm text-neutral-500">
-            Sprawdzam Twoje punkty…
+      {/* [E5] Rezerwacja z API partnera: płaci partner (D38) — bez „Zapłać” i punktów, licznik zostaje. */}
+      {reservation.partnerSale ? (
+        <div role="status" className="rounded-xl border border-neutral-200 bg-white p-5">
+          <p className="text-sm text-neutral-600">
+            Rezerwacja na: <strong className="text-neutral-900">{reservation.customerName}</strong>
           </p>
-        )}
-        {(lockedPoints !== null || hintData) && (
-          <PointsPicker
-            value={pointsInput}
-            onChange={(value) => {
-              setPointsInput(value);
-              if (error) setError(null);
-            }}
-            maxPoints={maxPoints}
-            balance={hintData?.balance ?? 0}
-            lockedPoints={lockedPoints}
-            error={parsed.error}
-            disabled={buying}
-          />
-        )}
+          <p className="mt-2 font-semibold text-neutral-900">Tę rezerwację opłaca partner, u którego ją złożono</p>
+          <p className="mt-1 text-sm text-neutral-600">
+            Bilet z kodem przekaże Ci partner po potwierdzeniu zakupu. Jeśli partner nie potwierdzi go przed końcem
+            licznika, miejsce wróci do puli.
+          </p>
+        </div>
+      ) : (
+        <div className="rounded-xl border border-neutral-200 bg-white p-5">
+          <p className="text-sm text-neutral-600">
+            Rezerwacja na: <strong className="text-neutral-900">{reservation.customerName}</strong>
+          </p>
+          <p className="mt-1 text-sm text-neutral-600">
+            Do zapłaty: <strong className="text-neutral-900">{formatPrice(toPay)}</strong>
+            {points > 0 && <> (w tym {formatPoints(points)} = {formatPrice(points)} punktami)</>}. Płatność obsługuje
+            Stripe — bilet z kodem dostaniesz zaraz po potwierdzeniu płatności.
+          </p>
 
-        {error && (
-          <div className="mt-4 space-y-2">
-            <Notice tone="error" title={error.title} autoFocus>
-              {error.message}
-            </Notice>
-            {error.offerWithoutPoints && lockedPoints === null && (
-              <button
-                type="button"
-                onClick={() => {
-                  setPointsInput("");
-                  setError(null);
-                }}
-                className="text-sm font-medium text-emerald-800 underline hover:text-emerald-950"
-              >
-                Zapłać bez punktów
-              </button>
-            )}
-          </div>
-        )}
+          {hint.kind === "loading" && lockedPoints === null && (
+            <p role="status" className="mt-4 text-sm text-neutral-500">
+              Sprawdzam Twoje punkty…
+            </p>
+          )}
+          {(lockedPoints !== null || hintData) && (
+            <PointsPicker
+              value={pointsInput}
+              onChange={(value) => {
+                setPointsInput(value);
+                if (error) setError(null);
+              }}
+              maxPoints={maxPoints}
+              balance={hintData?.balance ?? 0}
+              lockedPoints={lockedPoints}
+              error={parsed.error}
+              disabled={buying}
+            />
+          )}
 
-        <button
-          type="button"
-          onClick={() => void pay()}
-          disabled={buying || cooldown > 0 || Boolean(parsed.error)}
-          className="mt-4 w-full rounded-lg bg-emerald-700 px-4 py-3 text-lg font-semibold text-white transition hover:bg-emerald-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-900 disabled:cursor-wait disabled:opacity-60"
-        >
-          {buying
-            ? "Przechodzę do płatności…"
-            : cooldown > 0
-              ? `Spróbuj ponownie za ${cooldown} s`
-              : error
-                ? "Spróbuj ponownie"
-                : `${payLabel ?? "Zapłać"} ${formatPrice(toPay)}`}
-        </button>
-        <p className="mt-3 text-xs leading-relaxed text-neutral-500">
-          Płatność obsługuje Stripe w trybie testowym — pieniądze nie są pobierane. Karta testowa: 4242 4242 4242
-          4242, dowolna przyszła data ważności i dowolne CVC.
-        </p>
-      </div>
+          {error && (
+            <div className="mt-4 space-y-2">
+              <Notice tone="error" title={error.title} autoFocus>
+                {error.message}
+              </Notice>
+              {error.offerWithoutPoints && lockedPoints === null && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPointsInput("");
+                    setError(null);
+                  }}
+                  className="text-sm font-medium text-emerald-800 underline hover:text-emerald-950"
+                >
+                  Zapłać bez punktów
+                </button>
+              )}
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => void pay()}
+            disabled={buying || cooldown > 0 || Boolean(parsed.error)}
+            className="mt-4 w-full rounded-lg bg-emerald-700 px-4 py-3 text-lg font-semibold text-white transition hover:bg-emerald-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-900 disabled:cursor-wait disabled:opacity-60"
+          >
+            {buying
+              ? "Przechodzę do płatności…"
+              : cooldown > 0
+                ? `Spróbuj ponownie za ${cooldown} s`
+                : error
+                  ? "Spróbuj ponownie"
+                  : `${payLabel ?? "Zapłać"} ${formatPrice(toPay)}`}
+          </button>
+          <p className="mt-3 text-xs leading-relaxed text-neutral-500">
+            Płatność obsługuje Stripe w trybie testowym — pieniądze nie są pobierane. Karta testowa: 4242 4242 4242
+            4242, dowolna przyszła data ważności i dowolne CVC.
+          </p>
+        </div>
+      )}
     </div>
   );
 }

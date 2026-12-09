@@ -1,4 +1,5 @@
 // Wspólne dane i narzędzia testów: kursy testowe w pociag_test, wywołania handlerów.
+import { randomBytes } from "node:crypto";
 import type { Collection } from "mongodb";
 import type Stripe from "stripe";
 import { GET as getEventRoute } from "@/app/api/events/[id]/route";
@@ -9,17 +10,24 @@ import { GET as getTicketRoute } from "@/app/api/tickets/[code]/route";
 import {
   getDb,
   LOYALTY_MEMBERS_COLLECTION,
+  PARTNER_EVENTS_COLLECTION,
+  PARTNER_IDEMPOTENCY_COLLECTION,
+  PARTNER_WEBHOOKS_COLLECTION,
+  PARTNERS_COLLECTION,
   RESEND_EVENTS_COLLECTION,
   RESERVATIONS_COLLECTION,
   STRIPE_EVENTS_COLLECTION,
   WAITLIST_COLLECTION,
   WAITLIST_STATE_COLLECTION,
+  WEBHOOK_DELIVERIES_COLLECTION,
 } from "@/lib/db";
 import { EVENTS_COLLECTION } from "@/lib/events";
 import { loyaltyTiming } from "@/lib/loyalty";
+import { hashApiKey } from "@/lib/partnerAuth";
 import { acceptPayment } from "@/lib/payments";
+import { RATE_LIMITS_COLLECTION } from "@/lib/rateLimit";
 import { resetMemoryLoyalty, resetVoucherifyRateLimit } from "@/lib/voucherify";
-import type { Reservation, TrainEvent, Wagon } from "@/lib/types";
+import type { Partner, Reservation, TrainEvent, Wagon } from "@/lib/types";
 
 export const TEST_DB = "pociag_test";
 
@@ -101,6 +109,17 @@ export async function resetTestData(): Promise<void> {
   await db.collection(WAITLIST_COLLECTION).deleteMany({});
   await db.collection(WAITLIST_STATE_COLLECTION).deleteMany({});
   await db.collection(RESEND_EVENTS_COLLECTION).deleteMany({});
+  // [E5] Partnerzy testowi, idempotencja, webhooki, outbox, dostawy i liczniki limitu partnera.
+  for (const name of [
+    PARTNERS_COLLECTION,
+    PARTNER_IDEMPOTENCY_COLLECTION,
+    PARTNER_WEBHOOKS_COLLECTION,
+    PARTNER_EVENTS_COLLECTION,
+    WEBHOOK_DELIVERIES_COLLECTION,
+  ]) {
+    await db.collection(name).deleteMany({});
+  }
+  await db.collection<{ _id: string }>(RATE_LIMITS_COLLECTION).deleteMany({ _id: { $regex: /^partner/ } });
   resetMemoryLoyalty();
   resetVoucherifyRateLimit();
 }
@@ -198,4 +217,76 @@ export async function apiGetTicket(code: string): Promise<ApiResult> {
 /** GET /api/events/:id (Kamil) — sprawdzamy, że takenSeats widzi nasze rezerwacje. */
 export async function apiGetEvent(id: string): Promise<ApiResult> {
   return toResult(await getEventRoute(new Request(`${BASE}/api/events/x`), { params: Promise.resolve({ id }) }));
+}
+
+// --- [E5] Partnerzy ---
+
+/** Partner testowy z nowym kluczem (jak npm run partner:key). Klucz tylko w pamięci testu. */
+export async function createTestPartner(
+  id = "partner-test-a",
+  name = "Partner testowy",
+): Promise<{ partner: Partner; key: string }> {
+  const key = `knd_test_${randomBytes(16).toString("hex")}`;
+  const partner: Partner = {
+    _id: id,
+    name,
+    keyHash: hashApiKey(key),
+    keyLast4: key.slice(-4),
+    active: true,
+    createdAt: new Date(),
+  };
+  const db = await getDb();
+  await db.collection<Partner>(PARTNERS_COLLECTION).replaceOne({ _id: id }, partner, { upsert: true });
+  return { partner, key };
+}
+
+type RouteHandler<Ctx> = (req: Request, ctx: Ctx) => Promise<Response>;
+
+/**
+ * Wywołanie route'u partnera jak z sieci. key — Bearer (null = bez nagłówka). body — obiekt → JSON,
+ * string → dosłownie. params — parametry dynamicznego segmentu (id, path).
+ */
+export async function partnerCall<P extends Record<string, string | string[]>>(
+  handler: RouteHandler<{ params: Promise<P> }>,
+  opts: { key: string | null; method?: string; path?: string; body?: unknown; headers?: Record<string, string>; params?: P },
+): Promise<ApiResult> {
+  const headers = new Headers(opts.headers);
+  if (opts.key !== null) headers.set("Authorization", `Bearer ${opts.key}`);
+  const body = opts.body === undefined ? undefined : typeof opts.body === "string" ? opts.body : JSON.stringify(opts.body);
+  const req = new Request(`${BASE}${opts.path ?? "/api/partner/v1/x"}`, { method: opts.method ?? "GET", body, headers });
+  return toResult(await handler(req, { params: Promise.resolve((opts.params ?? {}) as P) }));
+}
+
+let mcpRequestId = 0;
+
+/** Odpowiedź JSON-RPC z /api/mcp — JSON albo strumień SSE z jednym zdarzeniem „message”. */
+function parseMcpBody(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    const data = text
+      .split("\n")
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trim())
+      .join("");
+    return data ? JSON.parse(data) : undefined;
+  }
+}
+
+/** Jedno wywołanie JSON-RPC do /api/mcp (bezstanowy Streamable HTTP — bez initialize). */
+export async function mcpCall(
+  handler: (req: Request) => Promise<Response>,
+  key: string | null,
+  method: string,
+  params: Record<string, unknown> = {},
+): Promise<ApiResult & { rpc: unknown }> {
+  const headers = new Headers({ "Content-Type": "application/json", Accept: "application/json, text/event-stream" });
+  if (key !== null) headers.set("Authorization", `Bearer ${key}`);
+  const req = new Request(`${BASE}/api/mcp`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ jsonrpc: "2.0", id: ++mcpRequestId, method, params }),
+  });
+  const result = await toResult(await handler(req));
+  return { ...result, rpc: parseMcpBody(result.text) };
 }

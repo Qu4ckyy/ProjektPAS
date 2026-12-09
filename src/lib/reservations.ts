@@ -16,6 +16,7 @@ import type {
   ErrorCode,
   Reservation,
   ReservationResponse,
+  ReservationSource,
   TicketResponse,
   TrainEvent,
 } from "@/lib/types";
@@ -87,9 +88,23 @@ export async function getTakenSeats(eventId: string): Promise<string[]> {
   return seats.sort();
 }
 
-/** Aktywna rezerwacja tego miejsca należy do tej samej osoby (D6) — powtórka zamiast nowej rezerwacji. */
-function isSamePerson(holder: Pick<Reservation, "customerName" | "email">, customerName: string, email: string): boolean {
-  return holder.customerName === customerName && holder.email.toLowerCase() === email.toLowerCase();
+/**
+ * Aktywna rezerwacja tego miejsca należy do tej samej osoby (D6) — powtórka zamiast nowej rezerwacji.
+ * [E5] D37: tylko w obrębie jednego źródła — strona albo ten sam partner i kanał. Te same dane od innego
+ * partnera (albo ze strony) to cudza rezerwacja → SEAT_TAKEN; inaczej partner B dostałby id rezerwacji A.
+ */
+function isSamePerson(
+  holder: Pick<Reservation, "customerName" | "email" | "partner">,
+  customerName: string,
+  email: string,
+  source?: ReservationSource,
+): boolean {
+  return (
+    holder.customerName === customerName &&
+    holder.email.toLowerCase() === email.toLowerCase() &&
+    holder.partner?.id === source?.partnerId &&
+    holder.partner?.channel === source?.channel
+  );
 }
 
 /** D6: miejsce trzyma ważna (albo opłacona) rezerwacja tej samej osoby → ta sama rezerwacja. */
@@ -99,9 +114,10 @@ async function replayOf(
   seatId: string,
   customerName: string,
   email: string,
+  source?: ReservationSource,
 ): Promise<CreateReservationResult | null> {
   const holder = await reservations.findOne({ eventId, seatId, active: true });
-  if (!holder || !isSamePerson(holder, customerName, email)) return null;
+  if (!holder || !isSamePerson(holder, customerName, email, source)) return null;
   if (holder.status !== "paid" && holder.expiresAt <= new Date()) return null;
   return { ok: true, replay: true, reservationId: holder._id.toHexString(), expiresAt: holder.expiresAt, amount: holder.amount };
 }
@@ -111,8 +127,13 @@ async function replayOf(
  * Przed podwójną rezerwacją chroni unikalny indeks: przy równoległych żądaniach dokładnie jeden
  * insert przechodzi, reszta dostaje E11000 (Z1) i sprawdza, czyja jest blokująca rezerwacja:
  * tej samej osoby → ta sama rezerwacja (D6, Z22), kogoś innego → SEAT_TAKEN.
+ * [E5] source — rezerwacja założona kluczem partnera (API albo MCP, D37, D40): zapisuje pole partner,
+ * a powtórka D6 działa tylko w obrębie tego samego źródła. partnerId zawsze z klucza, nigdy z body.
  */
-export async function createReservation(input: CreateReservationBody): Promise<CreateReservationResult> {
+export async function createReservation(
+  input: CreateReservationBody,
+  source?: ReservationSource,
+): Promise<CreateReservationResult> {
   const { eventId, seatId, customerName, email } = input;
 
   const event = await getEvent(eventId);
@@ -128,12 +149,12 @@ export async function createReservation(input: CreateReservationBody): Promise<C
   // ma (D6, np. właściciel oferty), działa jak dotąd — sprawdzana przed kolejką i po jej przesunięciu
   // (przebieg mógł właśnie dać tej osobie ofertę na to miejsce). Kurs bez kolejki: jedno countWaiting.
   if ((await countWaiting(event._id)) > 0) {
-    const replay = await replayOf(reservations, event._id, seatId, customerName, email);
+    const replay = await replayOf(reservations, event._id, seatId, customerName, email, source);
     if (replay) return replay;
     await processWaitlist(event._id);
     if ((await countWaiting(event._id)) > 0) {
       return (
-        (await replayOf(reservations, event._id, seatId, customerName, email)) ?? {
+        (await replayOf(reservations, event._id, seatId, customerName, email, source)) ?? {
           ok: false,
           error: "SEAT_TAKEN",
           message: WAITLIST_SEAT_TAKEN_MESSAGE,
@@ -162,6 +183,7 @@ export async function createReservation(input: CreateReservationBody): Promise<C
       active: true,
       createdAt,
       expiresAt,
+      ...(source ? { partner: { id: source.partnerId, channel: source.channel } } : {}),
     };
     try {
       await reservations.insertOne(doc);
@@ -176,7 +198,7 @@ export async function createReservation(input: CreateReservationBody): Promise<C
       await releaseExpired(event._id, seatId);
       continue;
     }
-    if (isSamePerson(holder, customerName, email)) {
+    if (isSamePerson(holder, customerName, email, source)) {
       return {
         ok: true,
         replay: true,
@@ -238,6 +260,7 @@ export async function getReservation(id: string): Promise<ReservationResponse | 
     ...pointsFields(doc, event),
     pointsEarned: status === "paid" ? (doc.pointsEarned ?? 0) : null,
     fromWaitlist: typeof doc.waitlistId === "string",
+    partnerSale: doc.partner?.channel === "api",
     event,
   };
 }
