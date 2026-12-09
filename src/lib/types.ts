@@ -48,7 +48,127 @@ export type Reservation = {
   loyalty?: ReservationLoyalty;
   ticketEmail?: TicketEmail;
   waitlistId?: string; // [E4] oferta z listy oczekujących (D25); unikalne — jeden zapis = najwyżej jedna rezerwacja
+  partner?: ReservationPartner; // [E5] rezerwacja założona kluczem partnera (D37); NIGDY w publicznym API
 };
+
+// --- [E5] Partnerzy (§2) ---
+
+/** [E5] "api" — API partnera, "mcp" — asystent AI przez serwer MCP. */
+export type PartnerChannel = "api" | "mcp";
+
+/** [E5] Źródło rezerwacji założonej kluczem partnera — createReservation(input, source). */
+export type ReservationSource = { partnerId: string; channel: PartnerChannel };
+
+export type ReservationPartner = {
+  id: string; // partnerId z klucza, np. "partner-a"
+  channel: PartnerChannel;
+  confirmedAt?: Date; // sprzedaż potwierdzona przez partnera (D38) — rozliczenie miesięczne
+  events?: { purchased?: Date; expired?: Date }; // zdarzenia już utworzone w partner_events (D41)
+};
+
+/** [E5] Kolekcja partners (D34). Klucz w czystej postaci nigdy nie trafia do bazy. */
+export type Partner = {
+  _id: string; // "partner-a"
+  name: string;
+  keyHash: string; // sha256 hex klucza
+  keyLast4: string;
+  active: boolean;
+  createdAt: Date;
+  rotatedAt?: Date;
+};
+
+/** [E5] Kolekcja partner_idempotency (D39). */
+export type PartnerIdempotencyRecord = {
+  _id: string; // "<partnerId>:<sha256(Idempotency-Key)>"
+  partnerId: string;
+  requestHash: string;
+  status: "pending" | "done";
+  response?: { status: number; body: unknown };
+  lockUntil: Date;
+  createdAt: Date;
+  expiresAt: Date; // TTL — 24 h
+};
+
+/** [E5] Kolekcja partner_webhooks (D43). secret nigdy nie wraca w API poza 201. */
+export type PartnerWebhook = {
+  _id: string; // "wh_<32 hex>"
+  partnerId: string;
+  url: string;
+  secret: string; // "whsec_<64 hex>"
+  active: boolean;
+  createdAt: Date;
+  disabledAt?: Date;
+};
+
+export type PartnerEventType = "ticket.purchased" | "reservation.expired";
+
+export type TicketPurchasedData = {
+  reservationId: string;
+  eventId: string;
+  seatId: string;
+  code: string;
+  amount: number;
+  paidAt: string;
+  channel: PartnerChannel;
+  paidWith: "partner" | "customer";
+};
+
+export type ReservationExpiredData = {
+  reservationId: string;
+  eventId: string;
+  seatId: string;
+  expiresAt: string;
+  channel: PartnerChannel;
+};
+
+/** [E5] Treść zdarzenia wysyłana partnerowi (D42) — bez e-maila i imienia (Z89). */
+export type PartnerEventBody =
+  | { id: string; type: "ticket.purchased"; createdAt: string; data: TicketPurchasedData }
+  | { id: string; type: "reservation.expired"; createdAt: string; data: ReservationExpiredData };
+
+/** [E5] Kolekcja partner_events (outbox, D41). body — gotowy JSON, każda próba wysyła te same bajty. */
+export type PartnerEvent = {
+  _id: string; // "evt_<32 hex>"
+  partnerId: string;
+  reservationId: string;
+  type: PartnerEventType;
+  createdAt: Date;
+  body: string;
+};
+
+/** [E5] Kolekcja webhook_deliveries (D42). */
+export type WebhookDelivery = {
+  _id: ObjectId;
+  eventId: string;
+  webhookId: string;
+  partnerId: string;
+  status: "pending" | "sending" | "delivered" | "failed" | "cancelled";
+  attempts: number;
+  nextAttemptAt: Date;
+  lockUntil?: Date;
+  lastStatus?: number;
+  lastError?: string; // tylko do diagnozy, nigdy w API
+  deliveredAt?: Date;
+};
+
+/** [E5] GET /api/partner/v1/reservations/:id i get_reservation (MCP). */
+export type PartnerReservationResponse = {
+  reservationId: string;
+  eventId: string;
+  seatId: string;
+  status: ReservationStatus;
+  expiresAt: string;
+  code?: string;
+};
+
+/** [E5] 201/200 POST /api/partner/v1/reservations. */
+export type PartnerCreateReservationResponse = { reservationId: string; expiresAt: string };
+
+/** [E5] 201 POST /api/partner/v1/webhooks — secret pokazany jedyny raz. */
+export type PartnerWebhookCreatedResponse = { webhookId: string; secret: string };
+
+/** [E5] Format błędów API partnera i MCP (D35). */
+export type PartnerApiError = { error: { code: ErrorCode; message: string } };
 
 // --- [E3] Punkty i mail (§2) ---
 
@@ -67,7 +187,7 @@ export type ReservationLoyalty = {
 };
 
 export type TicketEmail = {
-  status: "sending" | "sent" | "retry" | "failed" | "bounced"; // [E4] bounced — webhook Resend, bilet działa dalej
+  status: "sending" | "sent" | "retry" | "failed" | "bounced" | "skipped"; // [E4] bounced — webhook Resend, bilet działa dalej; [E5] skipped — sprzedaż partnera (D38)
   attempts: number;
   resendId?: string;
   lastError?: string; // tylko do diagnozy, nigdy w API
@@ -210,6 +330,7 @@ export type ReservationResponse = {
   cardAmount: number; // [E3] amount − pointsUsed
   pointsEarned: number | null; // [E3] null przed opłaceniem
   fromWaitlist: boolean; // [E4] oferta z listy oczekujących (D25)
+  partnerSale: boolean; // [E5] rezerwacja z API partnera — płaci partner, strona nie pokazuje „Zapłać” (D38)
   event: TrainEvent;
 };
 
@@ -261,6 +382,14 @@ export type ErrorCode =
   | "EVENT_NOT_SOLD_OUT"
   | "WAITLIST_FULL"
   | "WAITLIST_NOT_FOUND"
+  | "NOT_FOUND"
+  | "IDEMPOTENCY_KEY_REUSED"
+  | "IDEMPOTENCY_IN_PROGRESS"
+  | "PARTNER_RESERVATION"
+  | "ASSISTANT_RESERVATION"
+  | "PARTNER_HOLD_LIMIT"
+  | "WEBHOOK_LIMIT"
+  | "WEBHOOK_NOT_FOUND"
   | "INTERNAL_ERROR";
 
 /** [E3] Odmowy punktowe mają dodatkowe pole liczbowe (§4). */

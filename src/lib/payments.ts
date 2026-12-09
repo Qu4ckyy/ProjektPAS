@@ -7,6 +7,7 @@ import { getDb, isDuplicateKeyError, RESERVATIONS_COLLECTION, STRIPE_EVENTS_COLL
 import { runAfterResponse } from "@/lib/after";
 import { earnForPurchase, settleLoyalty } from "@/lib/loyalty";
 import { sendTicketEmail } from "@/lib/mail";
+import { notifyPartner } from "@/lib/partnerEvents";
 import { pointsEarnedFor } from "@/lib/points";
 import { getStripe } from "@/lib/stripe";
 import type { RefundReason, Reservation } from "@/lib/types";
@@ -111,7 +112,8 @@ export async function acceptPayment(session: Stripe.Checkout.Session, confirmedA
       );
       if (paid?.code) {
         await runAfterResponse("payments:after", () =>
-          Promise.allSettled([earnForPurchase(reservationId), sendTicketEmail(reservationId)]),
+          // [E5] Rezerwacja z MCP opłacona przez użytkownika → ticket.purchased dla partnera (D41).
+          Promise.allSettled([earnForPurchase(reservationId), sendTicketEmail(reservationId), notifyPartner(reservationId)]),
         );
       }
       return paid?.code ?? null;

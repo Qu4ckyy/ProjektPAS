@@ -27,6 +27,7 @@ Indeksy kolekcji `reservations` zakłada samo pierwsze połączenie (i `npm run 
 | `npm test` | testy vitest (Eryk), na bazie `pociag_test` |
 | `npm run attack -- <URL> [--slow --ttl 120]` | atak na API wg CONTRACT.md §7 (Mateusz) |
 | `npm run reset -- --yes` | czyści rezerwacje i wgrywa kursy od nowa (`--prod` dla bazy `pociag`) |
+| `npm run partner:key -- <id> "<nazwa>"` | **[E5]** nowy klucz API partnera (wypisany raz; stary przestaje działać) |
 
 ## Stripe lokalnie (Etap II)
 
@@ -84,6 +85,35 @@ CRON_SECRET=dowolny-lokalny-ciag-min-32-znaki-1234567890
 5. „Wypisz mnie” w trakcie oferty oddaje miejsce następnej osobie, a gdy nikt nie czeka — wraca do puli (`soldOut: false`).
 
 Zegar na produkcji to cron-job.org co minutę (`GET /api/cron/waitlist` z tym samym nagłówkiem) i zapasowy Vercel Cron raz dziennie.
+
+## Partnerzy i asystent AI lokalnie (Etap V)
+
+Dokumentacja dla partnerów: [`/docs`](http://localhost:3000/docs). Po `git pull`: `npm install` (nowe zależności MCP) i `npm run seed` (nowy kurs **`partner-test`**).
+
+1. Lokalny klucz partnera (wypisany jeden raz — **nie wklejaj go do czatu z agentem ani do repo**):
+
+   ```bash
+   npm run partner:key -- partner-a "Partner A"
+   export KONDUKTOR_KEY=<klucz z wyjścia>
+   ```
+
+2. API partnera:
+
+   ```bash
+   curl localhost:3000/api/partner/v1/events -H "Authorization: Bearer $KONDUKTOR_KEY"
+   curl -X POST localhost:3000/api/partner/v1/reservations -H "Authorization: Bearer $KONDUKTOR_KEY" \
+     -H "Idempotency-Key: test-1" \
+     -d '{"eventId":"partner-test","seatId":"1-1","customerName":"Jan Partner","email":"jan@example.com"}'
+   curl -X POST localhost:3000/api/partner/v1/reservations/<reservationId>/confirm -H "Authorization: Bearer $KONDUKTOR_KEY"
+   ```
+
+3. Webhooki: adres z [webhook.site](https://webhook.site) albo — z `PARTNER_WEBHOOK_ALLOW_LOCAL=1` w `.env.local` — `http://localhost:…`. Zegar zdarzeń:
+
+   ```bash
+   curl -H "Authorization: Bearer $CRON_SECRET" localhost:3000/api/cron/partner-events
+   ```
+
+4. MCP: `npx @modelcontextprotocol/inspector` (transport Streamable HTTP, adres `http://localhost:3000/api/mcp`, nagłówek `Authorization: Bearer <klucz>`) albo Claude Code: `claude mcp add --transport http konduktor http://localhost:3000/api/mcp --header "Authorization: Bearer $KONDUKTOR_KEY"`.
 
 ## Kto co zrobił (Etap I)
 

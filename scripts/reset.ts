@@ -11,6 +11,7 @@
 // których zwrot jeszcze nie przeszedł, po resecie już nie wrócą (skrypt ostrzega).
 // [E4] Czyści też listę oczekujących (waitlist), liczniki i blokady kolejek (waitlist_state) i log webhooków
 // Resend (resend_events).
+// [E5] Czyści idempotencję, webhooki, zdarzenia i dostawy partnerów; kolekcja partners (klucze) zostaje (D47).
 import { config } from "dotenv";
 import { sampleEvents } from "../src/data/events";
 import {
@@ -18,11 +19,15 @@ import {
   ensureIndexes,
   getDb,
   LOYALTY_MEMBERS_COLLECTION,
+  PARTNER_EVENTS_COLLECTION,
+  PARTNER_IDEMPOTENCY_COLLECTION,
+  PARTNER_WEBHOOKS_COLLECTION,
   RESEND_EVENTS_COLLECTION,
   RESERVATIONS_COLLECTION,
   STRIPE_EVENTS_COLLECTION,
   WAITLIST_COLLECTION,
   WAITLIST_STATE_COLLECTION,
+  WEBHOOK_DELIVERIES_COLLECTION,
 } from "../src/lib/db";
 import { EVENTS_COLLECTION } from "../src/lib/events";
 import { RATE_LIMITS_COLLECTION } from "../src/lib/rateLimit";
@@ -103,8 +108,20 @@ async function main() {
   const resendEvents = await db.collection(RESEND_EVENTS_COLLECTION).deleteMany({});
   console.log(`Usunięte zdarzenia Resend (log): ${resendEvents.deletedCount}`);
 
+  // [E5] Partnerzy (klucze) zostają (D47) — reset nie unieważnia kluczy przekazanych CEO.
+  // Czyścimy idempotencję, webhooki, outbox zdarzeń i dostawy.
+  for (const [collection, label] of [
+    [PARTNER_IDEMPOTENCY_COLLECTION, "wpisy Idempotency-Key"],
+    [PARTNER_WEBHOOKS_COLLECTION, "webhooki partnerów"],
+    [PARTNER_EVENTS_COLLECTION, "zdarzenia partnerów (outbox)"],
+    [WEBHOOK_DELIVERIES_COLLECTION, "dostawy webhooków"],
+  ] as const) {
+    const { deletedCount: count } = await db.collection(collection).deleteMany({});
+    console.log(`Usunięte ${label}: ${count}`);
+  }
+
   await ensureIndexes(db);
-  console.log("Indeksy rezerwacji i listy oczekujących: OK");
+  console.log("Indeksy rezerwacji, listy oczekujących i partnerów: OK");
 
   const events = db.collection<TrainEvent>(EVENTS_COLLECTION);
   for (const event of sampleEvents) await events.replaceOne({ _id: event._id }, event, { upsert: true });

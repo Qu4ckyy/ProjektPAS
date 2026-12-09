@@ -310,6 +310,7 @@ describe("GET /api/reservations/:id", () => {
         "eventId",
         "expiresAt",
         "fromWaitlist",
+        "partnerSale",
         "pointsEarned",
         "pointsUsed",
         "reservationId",
@@ -320,7 +321,7 @@ describe("GET /api/reservations/:id", () => {
     );
     expect(res.body).toMatchObject({ reservationId: id, eventId: FUTURE_EVENT._id, seatId: "2-1", status: "held" });
     // [E3] Przed „Zapłać” bez punktów, pointsEarned dopiero po opłaceniu. [E4] Zwykła rezerwacja, nie z kolejki.
-    expect(res.body).toMatchObject({ pointsUsed: 0, cardAmount: TEST_PRICE, pointsEarned: null, fromWaitlist: false });
+    expect(res.body).toMatchObject({ pointsUsed: 0, cardAmount: TEST_PRICE, pointsEarned: null, fromWaitlist: false, partnerSale: false });
     expect((res.body as { event: unknown }).event).toEqual(FUTURE_EVENT);
     expectIso((res.body as { expiresAt: string }).expiresAt);
     expectIso((res.body as { serverNow: string }).serverNow);
