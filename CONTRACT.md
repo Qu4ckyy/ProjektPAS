@@ -583,7 +583,7 @@ Edytujesz tylko swoje pliki. Zmiana w cudzym pliku = wiadomość do lidera. Wyj�
 
 **[E4] Karty Etapu IV:** Kamil — **karta A (lista oczekujących: zapis, `soldOut`, odczyt, wypisanie, strony)**, Eryk — **karta B (miejsce dla pierwszej osoby: przebieg kolejki, oferty, zegar)**, Mateusz — **karta C (mail z ofertą i webhook Resend)**. Prompty lidera (M1 szkielet, M2 karta C, M3 atak i wdrożenie) odpala Kamil — pliki z tych promptów dalej należą do Mateusza, a review i merge robi Mateusz.
 
-**[E5] Karty Etapu V:** Kamil — **karta A (API dla partnerów: klucze, limit, idempotencja, rezerwacja, potwierdzenie, wspólna logika `partner.ts`, sekcja API w `/docs`)**, Eryk — **karta B (powiadomienia: webhooki, outbox, podpis, dostawa z ponowieniami, zegar, sekcja zdarzeń w `/docs`)**, Mateusz — **karta C (asystent AI: serwer MCP, sekcja MCP w `/docs`)**. Jak w Etapie IV prompty lidera (M1 szkielet, M2 karta C, M3 atak, wdrożenie i demo) odpala Kamil, a pliki z nich należą do Mateusza.
+**[E5] Karty Etapu V:** Kamil — **karta A (API dla partnerów: klucze, limit, idempotencja, rezerwacja, potwierdzenie, wspólna logika `partner.ts`, sekcja API w `/docs`)**, Eryk — **karta B (powiadomienia: webhooki, outbox, podpis, dostawa z ponowieniami, zegar, sekcja zdarzeń w `/docs`)**, Mateusz — **karta C (asystent AI: serwer MCP, sekcja MCP w `/docs`)**. Każdy odpala swoje prompty: Mateusz — M1 (szkielet), M2 (karta C) i M3 (atak, wdrożenie, demo), Kamil — K5, Eryk — E5. Review i merge robi Mateusz.
 
 | Osoba | Pliki |
 |---|---|
@@ -622,11 +622,11 @@ Funkcje współdzielone (sygnatur nie zmieniamy; szkielet daje zaślepki):
 - **[E5]** `src/lib/checkout.ts` (Kamil): rezerwacja z `partner.channel: "api"` → `409 PARTNER_RESERVATION` przed Stripe i Voucherify.
 
 Git: branch na kartę, PR do `master`, review robi lider. Conventional Commits. **[E5]**
-- `feature/e5-skeleton` (prompt M1, odpala Kamil, wchodzi pierwszy),
+- `feature/e5-skeleton` (Mateusz, prompt M1, wchodzi pierwszy),
 - `feature/e5-partner-api` (Kamil, karta A),
 - `feature/e5-partner-webhooks` (Eryk, karta B),
-- `feature/e5-mcp` (prompt M2, odpala Kamil, karta C),
-- `feature/e5-attack` (prompt M3, odpala Kamil, po merge A, B i C).
+- `feature/e5-mcp` (Mateusz, prompt M2, karta C),
+- `feature/e5-attack` (Mateusz, prompt M3, po merge A, B i C).
 
 **[E4]**
 - `feature/e4-skeleton` (prompt M1, odpala Kamil, wchodzi pierwszy),
