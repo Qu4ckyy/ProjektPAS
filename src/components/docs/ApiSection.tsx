@@ -18,6 +18,7 @@ const ERROR_CODES: [number, string, string][] = [
   [404, "EVENT_NOT_FOUND", "nie ma takiego kursu"],
   [404, "RESERVATION_NOT_FOUND", "nie ma takiej rezerwacji albo należy do kogoś innego"],
   [404, "NOT_FOUND", "nie ma takiego endpointu"],
+  [405, "METHOD_NOT_ALLOWED", "endpoint nie obsługuje tej metody — dozwolone podaje nagłówek Allow"],
   [409, "SEAT_TAKEN", "miejsce zajęte — także gdy na kurs czeka lista oczekujących"],
   [409, "EVENT_DEPARTED", "pociąg już odjechał"],
   [409, "PARTNER_HOLD_LIMIT", `masz już ${PARTNER_MAX_HELD} nieopłaconych rezerwacji`],
@@ -280,8 +281,8 @@ export function ApiSection({ baseUrl }: { baseUrl: string }) {
           wynik.
         </li>
         <li>
-          <code>400</code> walidacji, <code>401</code>, <code>429</code> i <code>5xx</code> nie są zapisywane — popraw i
-          ponów z tym samym kluczem.
+          <code>400</code> walidacji, <code>401</code>, <code>429</code>, <code>5xx</code> i{" "}
+          <code>409 PARTNER_HOLD_LIMIT</code> nie są zapisywane — popraw albo poczekaj i ponów z tym samym kluczem.
         </li>
       </ol>
       <CodeBlock
@@ -329,15 +330,24 @@ export function ApiSection({ baseUrl }: { baseUrl: string }) {
           <strong>
             <code>409 PARTNER_HOLD_LIMIT</code>
           </strong>{" "}
-          — potwierdź rezerwacje, za które klienci zapłacili, albo poczekaj, aż nieopłacone wygasną.
+          — potwierdź rezerwacje, za które klienci zapłacili, albo poczekaj, aż nieopłacone wygasną, i ponów (może być z
+          tym samym <code>Idempotency-Key</code>).
         </li>
       </ul>
 
-      <h3 className="border-t border-neutral-200 pt-5 text-base font-semibold text-neutral-900">Nieznany endpoint</h3>
+      <h3 className="border-t border-neutral-200 pt-5 text-base font-semibold text-neutral-900">
+        Nieznany endpoint i zła metoda
+      </h3>
       <CodeBlock
         title="404 Not Found"
         language="json"
         code={`{"error":{"code":"NOT_FOUND","message":"Nie ma takiego endpointu."}}`}
+      />
+      <CodeBlock language="bash" code={`curl -X PUT ${api}/events \\\n  ${AUTH}`} />
+      <CodeBlock
+        title="405 Method Not Allowed · Allow: GET"
+        language="json"
+        code={`{"error":{"code":"METHOD_NOT_ALLOWED","message":"Ten endpoint obsługuje tylko: GET."}}`}
       />
     </DocsSection>
   );

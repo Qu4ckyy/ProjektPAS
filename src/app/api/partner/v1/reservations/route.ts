@@ -5,7 +5,7 @@
 import { partnerError } from "@/lib/errors";
 import { readIdempotencyKey, withIdempotency } from "@/lib/idempotency";
 import { reservePartnerSeat } from "@/lib/partner";
-import { readPartnerBody, withPartnerApi } from "@/lib/partnerAuth";
+import { partnerMethodNotAllowed, readPartnerBody, withPartnerApi } from "@/lib/partnerAuth";
 import type { PartnerCreateReservationResponse } from "@/lib/types";
 import { validateReservationBody } from "@/lib/validation";
 
@@ -29,3 +29,6 @@ export const POST = withPartnerApi("POST /api/partner/v1/reservations", async (r
     return { status: result.status, body: res };
   });
 });
+
+// Pozostałe metody → 405 METHOD_NOT_ALLOWED w formacie D35 (z Allow), a nie puste 405 z Next.
+export const { GET, PUT, PATCH, DELETE } = partnerMethodNotAllowed("/api/partner/v1/reservations", ["POST"]);
