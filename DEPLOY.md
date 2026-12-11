@@ -1,6 +1,6 @@
-# DEPLOY.md — wdrożenie Etapu IV (Vercel + MongoDB Atlas + Stripe + Voucherify + Resend + cron-job.org)
+# DEPLOY.md — wdrożenie Etapu V (Vercel + MongoDB Atlas + Stripe + Voucherify + Resend + cron-job.org)
 
-Checklista lidera. Odhaczaj po kolei. Atlas, Vercel, Stripe, Voucherify i Resend są skonfigurowane z Etapów I–III — w Etapie IV dochodzą lista oczekujących (nowe kursy i `waitlist-test`), webhook Resend i zegar co minutę na cron-job.org. **Kroki Etapu IV: §2c, §2d, §3a, §4a, §5a, §6b.**
+Checklista lidera. Odhaczaj po kolei. Atlas, Vercel, Stripe, Voucherify i Resend są skonfigurowane z Etapów I–III — w Etapie IV dochodzą lista oczekujących (nowe kursy i `waitlist-test`), webhook Resend i zegar co minutę na cron-job.org. **Kroki Etapu IV: §2c, §2d, §3a, §4a, §5a, §6b.** Etap V (API partnerów, webhooki partnerów, asystent MCP) dokłada drugie zadanie cron-job.org, kurs `partner-test` i klucze partnerów — **kroki Etapu V: §8 i §9.**
 
 ## 1. Kod
 
@@ -263,7 +263,128 @@ curl -s $B/api/waitlist/<waitlistId>                        # → { waitlistId, 
 curl -s -X DELETE $B/api/waitlist/<waitlistId>              # → status left (po zakupie 409 ALREADY_PAID)
 curl -s -i $B/api/cron/waitlist                             # → 401 bez sekretu
 curl -s -i -X POST $B/api/webhooks/resend -d '{}'           # → 400 INVALID_SIGNATURE
+# [E5] partnerzy (klucz w $KA z read -s, §8.5) — pełny opis: /docs
+curl -s -i $B/api/partner/v1/events                         # → 401 UNAUTHORIZED, WWW-Authenticate: Bearer
+curl -s -H "Authorization: Bearer $KA" $B/api/partner/v1/events   # → to samo co /api/events + X-RateLimit-*
+curl -s -X POST $B/api/partner/v1/reservations -H "Authorization: Bearer $KA" -H 'Idempotency-Key: zam-1' \
+  -H 'content-type: application/json' -d '{"eventId":"partner-test","seatId":"1-5","customerName":"Jan","email":"jan@example.com"}'
+# → 201 { reservationId, expiresAt }; ten sam klucz → ta sama odpowiedź + Idempotent-Replayed: true; inna treść → 400 IDEMPOTENCY_KEY_REUSED
+curl -s -X POST $B/api/partner/v1/reservations/<id>/confirm -H "Authorization: Bearer $KA"   # → 200 { code }
+curl -s -X POST $B/api/partner/v1/webhooks -H "Authorization: Bearer $KA" -H 'content-type: application/json' \
+  -d '{"url":"https://webhook.site/<uuid>"}'                # → 201 { webhookId, secret }; http://localhost → 400
+curl -s -i $B/api/cron/partner-events                       # → 401 bez sekretu
+curl -s -i -X POST $B/api/mcp                               # → 401 bez klucza (MCP: Streamable HTTP, Bearer)
 ```
+
+## 8. Etap V — partnerzy, webhooki, asystent MCP — [E5]
+
+Robi lider, po merge kart A, B, C i `npm run build` na świeżym `master` (§1). Kolejność: §8.1 → §8.6. Atlas, Vercel, `CRON_SECRET` i cron-job.org są z Etapu IV.
+
+### 8.1 Dane: `partner-test` (D47)
+
+```bash
+MONGODB_DB=pociag npm run seed      # dochodzi kurs partner-test (40 miejsc, 19,00 zł) — tylko do potwierdzeń w ataku
+MONGODB_DB=pociag npm run reset -- --yes --prod   # tylko gdy nikt nie płaci (§4)
+```
+
+- [ ] `reset` czyści `partner_idempotency`, `partner_webhooks`, `partner_events` i `webhook_deliveries`, a **kolekcję `partners` (klucze) zostawia** — wypisuje „Zachowani partnerzy (klucze API, D47): N”. Reset nie unieważnia kluczy, które ma CEO.
+- [ ] Sprawdzenie: `curl -s https://projekt-pas.vercel.app/api/events/partner-test` → 40 miejsc, `takenSeats: []`.
+- Każdy przebieg ataku kupuje (potwierdza) najwyżej 3 miejsca `partner-test` — opłacone nie wracają. Po ~10 przebiegach atak wypisze `SKIP … npm run reset`.
+
+### 8.2 Klucze `partner-a` i `partner-b` (D34)
+
+```bash
+MONGODB_DB=pociag npm run partner:key -- partner-a "Partner A"
+MONGODB_DB=pociag npm run partner:key -- partner-b "Partner B"
+```
+
+- [ ] Każde polecenie wypisuje klucz `knd_test_…` **jeden raz** — w bazie zostaje tylko SHA-256 i 4 ostatnie znaki. `MONGODB_DB=pociag` z wiersza poleceń wygrywa z `.env.local`; skrypt wypisuje nazwę bazy — sprawdź, że to `pociag`.
+- [ ] Klucze przekaż CEO **prywatnie** (komunikator 1:1, nie kanał zespołu). **Nigdy** do repo, czatu z agentem, logów, zrzutów ekranu ani do opisu PR.
+- [ ] Do ataku na produkcji klucze idą tylko przez env w Twoim terminalu (`ATTACK_PARTNER_KEY_A`, `ATTACK_PARTNER_KEY_B`, §8.5). Nie wpisuj ich w argumenty — zostają w historii powłoki; użyj `read -s`.
+- [ ] **Rotacja po teście CEO:** to samo polecenie jeszcze raz → nowy klucz, stary od razu `401`. Wyciek klucza: `npm run partner:key -- partner-a --disable` (klucz `401`, dane zostają).
+
+### 8.3 cron-job.org — drugie zadanie: zdarzenia partnerów (D41)
+
+Bez zegara `reservation.expired` wyszłoby dopiero przy odczycie rezerwacji, a ponowienia nieudanych dostaw (1 min, 5 min, 15 min, 1 h, …) w ogóle by nie ruszyły.
+
+- [ ] cron-job.org → **Create cronjob** (obok zadania listy oczekujących z §2d):
+  - URL: `https://projekt-pas.vercel.app/api/cron/partner-events`,
+  - harmonogram: **co minutę**,
+  - Advanced → **Headers**: `Authorization` = `Bearer <CRON_SECRET>` (ta sama wartość co w §2d),
+  - metoda `GET`, **timeout 30 s** (dostawa jednego zdarzenia ma 5 s timeoutu; reszta zostaje na kolejny przebieg), powiadomienia o błędach na mail lidera.
+- [ ] Po kilku minutach: **History** — **200** z treścią `{"events":…,"delivered":…,"failed":…}`. `401` = zły nagłówek.
+- [ ] Bez sekretu:
+
+  ```bash
+  curl -i https://projekt-pas.vercel.app/api/cron/partner-events                                       # → 401
+  curl -s -H "Authorization: Bearer $CRON_SECRET" https://projekt-pas.vercel.app/api/cron/partner-events   # → 200
+  ```
+
+### 8.4 Vercel — sprawdzenie zmiennych
+
+- [ ] **`PARTNER_WEBHOOK_ALLOW_LOCAL` NIE jest ustawione** w Production ani Preview (Settings → Environment Variables). Kod i tak je ignoruje, gdy jest `VERCEL_ENV`, ale nie zostawiamy go nigdzie poza `.env.local`.
+- [ ] `APP_URL=https://projekt-pas.vercel.app` — bez niego `reserve_seat` w MCP odpowiada `INTERNAL_ERROR` (nie da linku do zapłaty).
+- [ ] `RESERVATION_TTL_SECONDS=120` — rezerwacje partnera trwają tyle samo co zwykłe.
+- [ ] Redeploy po każdej zmianie zmiennych.
+- [ ] Sprawdzenie końcowe: `curl -s -o /dev/null -w "%{http_code}\n" https://projekt-pas.vercel.app/docs` → 200; `curl -i https://projekt-pas.vercel.app/api/partner/v1/events` → 401 z `WWW-Authenticate: Bearer`.
+
+### 8.5 Atak Etapu V
+
+```bash
+read -s ATTACK_PARTNER_KEY_A && export ATTACK_PARTNER_KEY_A   # wklej klucz partner-a, Enter (nic się nie wyświetli)
+read -s ATTACK_PARTNER_KEY_B && export ATTACK_PARTNER_KEY_B
+node scripts/attack.mjs https://projekt-pas.vercel.app
+node scripts/attack.mjs https://projekt-pas.vercel.app --slow --skip-b5
+# sama sekcja partnerów (bez Voucherify i maili):
+node scripts/attack.mjs https://projekt-pas.vercel.app --skip-b5 --skip-loyalty --skip-waitlist
+```
+
+- Sekcja „[E5] Partnerzy” (kod w `scripts/attack-partner.mjs`): auth (Z76), format błędów (D35), `events` == publiczne (D40), rezerwacje i walidacja (Z79), izolacja partnerów (Z77, Z93), `Idempotency-Key` (D39, Z80), confirm 5× równolegle (D38), `PARTNER_RESERVATION`, MCP (D44, Z91), webhook na nowy adres webhook.site z podpisem sprawdzonym kodem z `/docs` (D41, D42, Z84, Z89), SSRF (Z86), DELETE webhooka (D43), na końcu limit 65 żądań → 60 × 200 + 429, klucz B w tym czasie 200 (D36, Z78).
+- `--slow`: rezerwacja partnera bez potwierdzenia → po TTL `reservation.expired` na webhook.site (skrypt wypisuje opóźnienie po `expiresAt`; na produkcji robi to zegar z §8.3 — do ~70 s), brak `ticket.purchased` dla niej (Z82), confirm po TTL + 5 s → `410`.
+- Budżet na przebieg: **najwyżej 3 potwierdzenia** `partner-test` (skrypt sprawdza i wypisuje), **zero maili** (sprzedaż partnera nie wysyła biletu, MCP nie płaci), **jeden adres webhook.site**. Na końcu: liczba potwierdzeń, żądań na klucz i odebranych zdarzeń.
+- Limit 60/min na klucz: sekcja liczy własne żądania i zwalnia przed limitem; test limitu jest ostatni i czeka na puste okno (~1 min).
+- Bez kluczy w env sekcja wypisuje `SKIP` (reszta ataku bez zmian).
+
+Wynik lokalny Etapu V (11 grudnia 2026, `next dev`, TTL 120 s, lokalne klucze `partner-a`/`partner-b`, prawdziwy webhook.site, bez `--webhook-secret`): sama sekcja partnerów **86/86 PASS** (2 potwierdzenia, 113 żądań kluczem A, 5 kluczem B, `ticket.purchased` z poprawnym podpisem od razu po confirm, 65 żądań → 60 × 200 + 5 × 429, `Retry-After` 60 s); pełny przebieg z `--slow` **163/163 PASS** (`reservation.expired` 5 s po `expiresAt` — lokalnie bez zegara wyzwolone odczytem rezerwacji; brak `ticket.purchased` dla wygasłej; confirm po TTL → `410`; ~19 wywołań Voucherify, 3 oferty w logu). **Do powtórzenia na produkcji** po §8.1–§8.4 — tam `reservation.expired` tworzy zegar, skrypt wypisze opóźnienie.
+
+### 8.6 MCP Inspector na produkcji
+
+```bash
+npx @modelcontextprotocol/inspector
+```
+
+- [ ] Transport **Streamable HTTP**, URL `https://projekt-pas.vercel.app/api/mcp`, Authentication → Bearer, klucz `partner-b` (wklejany w okno Inspectora, nie w terminal).
+- [ ] **Connect** → Tools → **List Tools**: `search_events`, `get_seats`, `reserve_seat`, `get_reservation`.
+- [ ] `search_events` z `{"date":"2027-06-04"}` → IC 1500 i EIP 5300 z `departureLocal` i `priceLabel`.
+- [ ] Bez klucza → `401`.
+
+## 9. Test ręczny Etapu V (na produkcji) — [E5]
+
+Robi lider po §8. Godziny zapisuj z webhook.site i historii cron-job.org. Klucze tylko w `read -s` (§8.5).
+
+```bash
+B=https://projekt-pas.vercel.app
+read -s KA && export KA     # klucz partner-a
+read -s KB && export KB     # klucz partner-b
+```
+
+| # | Krok | Oczekiwane | Wynik |
+|---|---|---|---|
+| 1 | webhook.site → skopiuj „Your unique URL” (karta A). `curl -s -X POST $B/api/partner/v1/webhooks -H "Authorization: Bearer $KA" -H 'content-type: application/json' -d '{"url":"<URL A>"}'` | `201 { webhookId, secret }` — sekret zapisz w pliku poza repo | |
+| 2 | To samo dla partner-b na **drugi** adres webhook.site (karta B) | `201`, inny `webhookId` i `secret` | |
+| 3 | `curl -s -X POST $B/api/partner/v1/reservations -H "Authorization: Bearer $KA" -H 'Idempotency-Key: demo-1' -H 'content-type: application/json' -d '{"eventId":"partner-test","seatId":"2-20","customerName":"Jan Partnerski","email":"delivered+partner@resend.dev"}'`, potem **to samo jeszcze raz** | `201 { reservationId, expiresAt }`; powtórka: ta sama odpowiedź + nagłówek `Idempotent-Replayed: true` (`curl -i`) | |
+| 4 | `curl -s -X POST $B/api/partner/v1/reservations/<id>/confirm -H "Authorization: Bearer $KA"` | `200 { code }`; w ciągu kilku s na karcie A webhook.site `ticket.purchased` z `paidWith: "partner"`, bez e-maila; karta B — nic | |
+| 5 | Podpis (do 5 min od wysłania): body z webhook.site (Raw content) do `body.json` poza repo, `read -s WEBHOOK_SECRET && export WEBHOOK_SECRET` (sekret z kroku 1), `node scripts/verify-webhook.mjs body.json <X-Timestamp> <X-Signature>` — kod przeklejony z `/docs` | `true` (zmień jeden znak body → `false`) | |
+| 6 | Rezerwacja jak w 3 (nowy `Idempotency-Key`, `seatId` `2-19`), **bez confirm**; czekaj | po TTL (2 min) + do minuty: `reservation.expired` na karcie A; cron-job.org → History: 200; confirm tej rezerwacji → `410` | |
+| 7 | Claude Code z serwerem MCP partner-b (`claude mcp add --transport http konduktor $B/api/mcp --header "Authorization: Bearer $KB"`): „znajdź mi wolne miejsce na piątek 4 czerwca do Krakowa” → „zarezerwuj miejsce przy oknie dla Ola Asystentka, delivered+asystent@resend.dev”. Klucz trafia do lokalnej konfiguracji Claude Code — usuń serwer po teście (krok 13) | Claude woła `search_events` → `get_seats` → `reserve_seat`, podaje link `…/reservations/<id>` | |
+| 8 | Link z 7 w przeglądarce (bez banera partnera — rezerwację asystenta opłaca klient) → „Użyj wszystkich” punktów → `4242 4242 4242 4242` | bilet „kartą … · punktami 1000 pkt”; mail z biletem na `delivered+asystent@resend.dev` | |
+| 9 | Karta B webhook.site | `ticket.purchased` z `channel: "mcp"`, `paidWith: "customer"`; karta A — **nic** | |
+| 10 | „Sprawdź moją rezerwację” w Claude (`get_reservation`) | `paid` z kodem biletu | |
+| 11 | `for i in $(seq 70); do curl -s -o /dev/null -w "%{http_code}\n" -H "Authorization: Bearer $KA" $B/api/partner/v1/events; done \| sort \| uniq -c` | `60 200`, `10 429`; w tej samej minucie kluczem B → 200 | |
+| 12 | `DELETE $B/api/partner/v1/webhooks/<webhookId A>` (z kluczem A), drugi raz, potem kluczem B | `200`, `200`, `404` | |
+| 13 | Po teście: `claude mcp remove konduktor`, rotacja kluczy (§8.2), `reset` (§8.1) | stare klucze → `401`; `partner-test` znów wolny | |
+
+Budżet: 1 mail Resend (bilet z kroku 8), ~9 wywołań Voucherify, 1 potwierdzenie `partner-test`.
 
 ## Znane zachowania (świadome)
 
@@ -278,3 +399,6 @@ curl -s -i -X POST $B/api/webhooks/resend -d '{}'           # → 400 INVALID_SI
 - **[E4]** Miejsce po wygasłej rezerwacji trafia do kolejki 10 s po `expiresAt` (D27 — okno na spóźnioną płatność), a do pierwszego odczytu albo przebiegu zegara (najwyżej minuta). Oferta trwa tyle co rezerwacja (TTL), najpóźniej do odjazdu.
 - **[E4]** Strona kolejki przy `missed` mówi jednym zdaniem „nie zdążyłeś zapłacić albo mail nie doszedł” — odpowiedź API nie ma powodu (`missedReason` jest tylko w bazie).
 - **[E4]** Poprawny, ale cudzy adres e-mail na liście trzyma ofertę do końca TTL — tak samo jak zwykła rezerwacja z Etapu I (świadome ryzyko Z61). Odbity adres (`bounced@…`) oddaje miejsce od razu.
+- **[E5]** Rezerwacja z API partnera wygasa (i dostaje `reservation.expired`) zaraz po `expiresAt`, a rezerwacja asystenta MCP 60 s po `expiresAt` — klient może jeszcze kończyć płatność kartą (D41). Zdarzenie tworzy zegar z §8.3 (najwyżej minuta) albo pierwszy odczyt rezerwacji.
+- **[E5]** Odpowiedź `409 PARTNER_HOLD_LIMIT` z `Idempotency-Key` jest zapamiętana na 24 h jak każdy 409 (D39): partner, który powtórzy to samo zamówienie z tym samym kluczem, dostanie ten sam 409 — po zwolnieniu limitu trzeba nowego klucza.
+- **[E5]** Metoda, której endpoint partnera nie ma (np. `GET /api/partner/v1/webhooks`), dostaje od Next.js puste `405` — bez formatu `{ error: { code, message } }` (zgłoszone właścicielom kart, PR Etapu V).
