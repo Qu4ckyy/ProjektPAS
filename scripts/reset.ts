@@ -20,6 +20,7 @@ import {
   getDb,
   LOYALTY_MEMBERS_COLLECTION,
   PARTNER_EVENTS_COLLECTION,
+  PARTNERS_COLLECTION,
   PARTNER_IDEMPOTENCY_COLLECTION,
   PARTNER_WEBHOOKS_COLLECTION,
   RESEND_EVENTS_COLLECTION,
@@ -119,6 +120,8 @@ async function main() {
     const { deletedCount: count } = await db.collection(collection).deleteMany({});
     console.log(`Usunięte ${label}: ${count}`);
   }
+  const keptPartners = await db.collection(PARTNERS_COLLECTION).countDocuments();
+  console.log(`Zachowani partnerzy (klucze API, D47): ${keptPartners}`);
 
   await ensureIndexes(db);
   console.log("Indeksy rezerwacji, listy oczekujących i partnerów: OK");
