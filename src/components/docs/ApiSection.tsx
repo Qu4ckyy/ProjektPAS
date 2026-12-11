@@ -18,6 +18,7 @@ const ERROR_CODES: [number, string, string][] = [
   [404, "EVENT_NOT_FOUND", "nie ma takiego kursu"],
   [404, "RESERVATION_NOT_FOUND", "nie ma takiej rezerwacji albo należy do kogoś innego"],
   [404, "NOT_FOUND", "nie ma takiego endpointu"],
+  [405, "METHOD_NOT_ALLOWED", "endpoint nie obsługuje tej metody — dozwolone podaje nagłówek Allow"],
   [409, "SEAT_TAKEN", "miejsce zajęte — także gdy na kurs czeka lista oczekujących"],
   [409, "EVENT_DEPARTED", "pociąg już odjechał"],
   [409, "PARTNER_HOLD_LIMIT", `masz już ${PARTNER_MAX_HELD} nieopłaconych rezerwacji`],
@@ -333,11 +334,19 @@ export function ApiSection({ baseUrl }: { baseUrl: string }) {
         </li>
       </ul>
 
-      <h3 className="border-t border-neutral-200 pt-5 text-base font-semibold text-neutral-900">Nieznany endpoint</h3>
+      <h3 className="border-t border-neutral-200 pt-5 text-base font-semibold text-neutral-900">
+        Nieznany endpoint i zła metoda
+      </h3>
       <CodeBlock
         title="404 Not Found"
         language="json"
         code={`{"error":{"code":"NOT_FOUND","message":"Nie ma takiego endpointu."}}`}
+      />
+      <CodeBlock language="bash" code={`curl -X PUT ${api}/events \\\n  ${AUTH}`} />
+      <CodeBlock
+        title="405 Method Not Allowed · Allow: GET"
+        language="json"
+        code={`{"error":{"code":"METHOD_NOT_ALLOWED","message":"Ten endpoint obsługuje tylko: GET."}}`}
       />
     </DocsSection>
   );

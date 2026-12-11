@@ -147,3 +147,27 @@ export function withPartnerApi<Ctx = unknown>(
     }
   };
 }
+
+/** Metody, które może dostać route partnera — reszta (HEAD, OPTIONS) obsługuje Next sam. */
+const PARTNER_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"] as const;
+type PartnerMethod = (typeof PARTNER_METHODS)[number];
+
+/**
+ * 405 w formacie D35 dla metod, których endpoint nie obsługuje (np. GET /webhooks), z nagłówkiem Allow.
+ * Jak każda odpowiedź partnera: po uwierzytelnieniu i limicie (bez klucza → 401, żądanie liczy się do 60/min).
+ * Bez tego Next odpowiada pustym 405, którego partner nie odczyta jak reszty błędów.
+ * Użycie w route: export const { PUT, PATCH, DELETE } = partnerMethodNotAllowed("/api/partner/v1/events", ["GET"]);
+ */
+export function partnerMethodNotAllowed(
+  path: string,
+  allowed: readonly PartnerMethod[],
+): Record<PartnerMethod, ReturnType<typeof withPartnerApi>> {
+  const allow = allowed.join(", ");
+  const handler = withPartnerApi(`${path} (405)`, async () =>
+    partnerError(405, "METHOD_NOT_ALLOWED", `Ten endpoint obsługuje tylko: ${allow}.`, { Allow: allow }),
+  );
+  return Object.fromEntries(PARTNER_METHODS.map((method) => [method, handler])) as Record<
+    PartnerMethod,
+    ReturnType<typeof withPartnerApi>
+  >;
+}
