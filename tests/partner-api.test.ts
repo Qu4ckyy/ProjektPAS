@@ -438,6 +438,32 @@ describe("Idempotency-Key", () => {
     expect(replayed.headers.get("idempotent-replayed")).toBe("true");
   });
 
+  it("409 PARTNER_HOLD_LIMIT nie jest zapisany — po potwierdzeniu ten sam klucz rezerwuje (jak radzi /docs)", async () => {
+    const ids: string[] = [];
+    for (let i = 1; i <= PARTNER_MAX_HELD; i++) {
+      const result = await reservePartnerSeat(partnerA, seat(i <= 20 ? `1-${i}` : `2-${i - 20}`), "api");
+      if (!result.ok) throw new Error(result.code);
+      ids.push(result.reservationId);
+    }
+    const body = seat("2-20");
+    const limited = await reserve(keyA, body, withKey("zam-limit"));
+    expectPartnerError(limited, 409, "PARTNER_HOLD_LIMIT");
+    expect(await (await getDb()).collection(PARTNER_IDEMPOTENCY_COLLECTION).countDocuments({})).toBe(0);
+    // Limit wciąż pełny → ponowienie wykonuje się od nowa (nie replay) i znowu odmawia.
+    const stillLimited = await reserve(keyA, body, withKey("zam-limit"));
+    expectPartnerError(stillLimited, 409, "PARTNER_HOLD_LIMIT");
+    expect(stillLimited.headers.get("idempotent-replayed")).toBeNull();
+
+    expect((await confirm(keyA, ids[0])).status).toBe(200);
+    const retried = await reserve(keyA, body, withKey("zam-limit"));
+    expect(retried.status).toBe(201);
+    expect(retried.headers.get("idempotent-replayed")).toBeNull();
+    // Od teraz klucz pamięta sukces.
+    const replayed = await reserve(keyA, body, withKey("zam-limit"));
+    expect(replayed.headers.get("idempotent-replayed")).toBe("true");
+    expect(idOf(replayed)).toBe(idOf(retried));
+  });
+
   it("400 walidacji nie jest zapisany — ten sam klucz z poprawnym body działa", async () => {
     expectPartnerError(await reserve(keyA, seat("1-13", { email: "zly" }), withKey("zam-6")), 400, "VALIDATION_ERROR");
     expect((await reserve(keyA, seat("1-13"), withKey("zam-6"))).status).toBe(201);

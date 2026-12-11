@@ -281,8 +281,8 @@ export function ApiSection({ baseUrl }: { baseUrl: string }) {
           wynik.
         </li>
         <li>
-          <code>400</code> walidacji, <code>401</code>, <code>429</code> i <code>5xx</code> nie są zapisywane — popraw i
-          ponów z tym samym kluczem.
+          <code>400</code> walidacji, <code>401</code>, <code>429</code>, <code>5xx</code> i{" "}
+          <code>409 PARTNER_HOLD_LIMIT</code> nie są zapisywane — popraw albo poczekaj i ponów z tym samym kluczem.
         </li>
       </ol>
       <CodeBlock
@@ -330,7 +330,8 @@ export function ApiSection({ baseUrl }: { baseUrl: string }) {
           <strong>
             <code>409 PARTNER_HOLD_LIMIT</code>
           </strong>{" "}
-          — potwierdź rezerwacje, za które klienci zapłacili, albo poczekaj, aż nieopłacone wygasną.
+          — potwierdź rezerwacje, za które klienci zapłacili, albo poczekaj, aż nieopłacone wygasną, i ponów (może być z
+          tym samym <code>Idempotency-Key</code>).
         </li>
       </ul>
 
