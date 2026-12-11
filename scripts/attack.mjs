@@ -1,7 +1,8 @@
 // Atak na API wg kryteriów CEO (etapy I i II) i zagrożeń CONTRACT.md §7 — Etap III (punkty Voucherify, mail Resend)
-// i [E4] Etap IV (lista oczekujących na kursie waitlist-test, mail z ofertą, webhook Resend, zegar).
+// i [E4] Etap IV (lista oczekujących na kursie waitlist-test, mail z ofertą, webhook Resend, zegar)
+// i [E5] Etap V (API partnera, webhooki partnerów, MCP, limit 60/min na klucz — scripts/attack-partner.mjs).
 // Użycie: node scripts/attack.mjs [BASE_URL] [--slow] [--webhook-secret whsec_...] [--resend-webhook-secret whsec_...]
-//                                 [--skip-b5] [--skip-loyalty] [--skip-waitlist]
+//                                 [--skip-b5] [--skip-loyalty] [--skip-waitlist] [--skip-partners]
 //   BASE_URL          domyślnie http://localhost:3000
 //   --slow            dodatkowo A2, B4, C2, C4: czeka, aż rezerwacje wygasną (TTL serwera + ok. 20 s);
 //                     [E4] oferty z kolejki, Z56, Z57, wypisanie z ofertą, odbity mail z ofertą (Z65)
@@ -12,9 +13,14 @@
 //   --skip-b5         bez zalewania API (B5) — zużywa do 40 miejsc na czas TTL
 //   --skip-loyalty    bez scenariuszy punktów — zero wywołań Voucherify (sandbox: 100 na godzinę na projekt)
 //   --skip-waitlist   [E4] bez sekcji listy oczekujących (zero maili z ofertą)
-// Nigdy nie płacimy za miejsce waitlist-test: opłacone miejsce nigdy nie wraca do puli.
+//   --skip-partners   [E5] bez sekcji partnerów. Sekcja wymaga kluczy w env (nigdy w argumentach ani w repo):
+//                     ATTACK_PARTNER_KEY_A=… ATTACK_PARTNER_KEY_B=… node scripts/attack.mjs <URL>
+//                     Z --slow dodatkowo: wygaśnięcie rezerwacji partnera, reservation.expired i confirm → 410.
+// Nigdy nie płacimy za miejsce waitlist-test: opłacone miejsce nigdy nie wraca do puli. [E5] Na partner-test najwyżej
+// 3 potwierdzenia partnera na przebieg (opłacone miejsca też nie wracają — po ~10 przebiegach npm run reset).
 // Czysty Node 20+, bez zależności. Exit code 1, jeśli cokolwiek padło.
 import { createHmac } from "node:crypto";
+import { PARTNER_TEST_ID, partnerAttack } from "./attack-partner.mjs";
 
 const args = process.argv.slice(2);
 const flag = (name) => args.includes(name);
@@ -29,6 +35,7 @@ const SLOW = flag("--slow");
 const SKIP_B5 = flag("--skip-b5");
 const SKIP_LOYALTY = flag("--skip-loyalty");
 const SKIP_WAITLIST = flag("--skip-waitlist");
+const SKIP_PARTNERS = flag("--skip-partners");
 const WEBHOOK_SECRET = option("--webhook-secret");
 const RESEND_WEBHOOK_SECRET = option("--resend-webhook-secret");
 const IS_LOCAL = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(BASE);
@@ -57,6 +64,8 @@ const results = [];
 const notes = [];
 const errorResponses = [];
 let rateLimitWaits = 0;
+/** [E5] Podsumowanie sekcji partnerów (budżet) albo null. */
+let partnerRun = null;
 
 function check(id, name, pass, detail = "") {
   results.push({ id, name, pass: Boolean(pass), detail });
@@ -162,7 +171,7 @@ async function loadEvents() {
   const pools = [];
   for (const event of list.body) {
     // [E4] waitlist-test ma swoją sekcję — zwykłe scenariusze nie zajmują jego dwóch miejsc.
-    if (event._id === WAITLIST_TEST_ID) continue;
+    if (event._id === WAITLIST_TEST_ID || event._id === PARTNER_TEST_ID) continue; // [E5] partner-test też ma swoją sekcję
     if (new Date(event.startsAt).getTime() <= Date.now() + 10 * 60 * 1000) continue;
     const details = await get(`/api/events/${encodeURIComponent(event._id)}`);
     const taken = new Set(details.body?.takenSeats ?? []);
@@ -695,6 +704,12 @@ async function main() {
     note("pominięto B5 (--skip-b5).");
   }
 
+  if (!SKIP_PARTNERS) {
+    partnerRun = await partnerAttack({ BASE, SLOW, IS_LOCAL, RUN, check, note, section, sleep, get, request });
+  } else {
+    note("pominięto sekcję partnerów (--skip-partners).");
+  }
+
   section("Format błędów i wycieki");
   const jsonErrors = errorResponses.filter((r) => r.body !== undefined);
   check("§4", "każdy błąd JSON ma { error, message } jako stringi", jsonErrors.every((r) => isApiError(r)), `${jsonErrors.length} odpowiedzi`);
@@ -973,6 +988,13 @@ if (!SKIP_WAITLIST) {
   check("Z73", `najwyżej ${OFFER_EMAIL_BUDGET} maili z ofertą na przebieg`, offers <= OFFER_EMAIL_BUDGET, `${offers}`);
 }
 
+if (partnerRun) {
+  const { confirms, totals, eventsReceived, webhook } = partnerRun;
+  note(
+    `[E5] potwierdzenia na ${PARTNER_TEST_ID}: ${confirms} (budżet 3), żądania kluczem A: ${totals.A}, B: ${totals.B}, ` +
+      `bez klucza: ${totals.none}; zdarzenia odebrane na webhook.site: ${eventsReceived}${webhook ? "" : " (bez webhook.site)"}.`,
+  );
+}
 if (rateLimitWaits) note(`${rateLimitWaits}× czekałem na Retry-After (limit 40 / 10 s działa także na moje scenariusze).`);
 if (!SKIP_LOYALTY) {
   note(`szacowane wywołania Voucherify: ~${voucherifyCalls} (budżet ataku ${VOUCHERIFY_BUDGET}, limit sandboxa 100 na godzinę na projekt).`);
