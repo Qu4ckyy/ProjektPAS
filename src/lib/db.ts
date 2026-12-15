@@ -145,7 +145,16 @@ export async function ensureIndexes(db: Db): Promise<void> {
     .collection(PARTNER_IDEMPOTENCY_COLLECTION)
     .createIndexes([{ key: { expiresAt: 1 }, name: "ttl_expires", expireAfterSeconds: 0 }]);
   // [E5] Aktywne webhooki partnera (limit 5, D43; dostawy dla nowego zdarzenia).
-  await db.collection(PARTNER_WEBHOOKS_COLLECTION).createIndexes([{ key: { partnerId: 1, active: 1 }, name: "partner_active" }]);
+  await db.collection(PARTNER_WEBHOOKS_COLLECTION).createIndexes([
+    { key: { partnerId: 1, active: 1 }, name: "partner_active" },
+    // [E5] Limit 5 aktywnych webhooków także przy wyścigu (Z95): aktywny webhook zajmuje slot 0–4 partnera.
+    {
+      key: { partnerId: 1, slot: 1 },
+      name: "uniq_active_slot",
+      unique: true,
+      partialFilterExpression: { active: true, slot: { $type: "number" } },
+    },
+  ]);
   // [E5] Każde zdarzenie rezerwacji najwyżej raz (D41, Z84).
   await db
     .collection(PARTNER_EVENTS_COLLECTION)

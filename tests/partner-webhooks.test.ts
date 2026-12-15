@@ -26,7 +26,7 @@ import {
   RETRY_SCHEDULE_MS,
   sweepPartnerEvents,
 } from "@/lib/partnerEvents";
-import { MAX_ACTIVE_WEBHOOKS, signPayload } from "@/lib/partnerWebhooks";
+import { disableWebhook, MAX_ACTIVE_WEBHOOKS, registerWebhook, signPayload } from "@/lib/partnerWebhooks";
 import { acceptPayment } from "@/lib/payments";
 import { claimPointsSpend, createReservation, finishPointsSpend, saveCheckoutSession } from "@/lib/reservations";
 import { getStripe } from "@/lib/stripe";
@@ -276,6 +276,41 @@ describe("POST /api/partner/v1/webhooks (D43)", () => {
     expect(results.filter((r) => r.status === 201)).toHaveLength(5);
     expect(results.filter((r) => r.status === 409)).toHaveLength(3);
     expect(await (await collection(PARTNER_WEBHOOKS_COLLECTION)).countDocuments({ partnerId: "partner-a", active: true })).toBe(5);
+  });
+
+  it("Z95: 5 rund po 12 równoległych rejestracji, między rundami DELETE dwóch → zawsze dokładnie 5 aktywnych, każdy w innym slocie", async () => {
+    const webhooks = await collection<PartnerWebhook & { slot?: number }>(PARTNER_WEBHOOKS_COLLECTION);
+    for (let round = 0; round < 5; round++) {
+      const results = await Promise.all(
+        Array.from({ length: 12 }, (_, i) => registerWebhook("partner-a", { url: `${HOOK_URL}/${round}-${i}` })),
+      );
+      expect(results.filter((r) => r.ok)).toHaveLength(round === 0 ? 5 : 2);
+      expect(results.filter((r) => !r.ok && r.code === "WEBHOOK_LIMIT")).toHaveLength(round === 0 ? 7 : 10);
+      const active = await webhooks.find({ partnerId: "partner-a", active: true }).toArray();
+      expect(active).toHaveLength(MAX_ACTIVE_WEBHOOKS);
+      expect(new Set(active.map((w) => w.slot))).toEqual(new Set([0, 1, 2, 3, 4]));
+      for (const w of active.slice(0, 2)) expect(await disableWebhook("partner-a", w._id)).toBe(true);
+    }
+    // Indeks pilnuje limitu niezależnie od kodu: drugi aktywny w zajętym slocie → E11000.
+    const taken = (await webhooks.findOne({ partnerId: "partner-a", active: true }))!;
+    await expect(webhooks.insertOne({ ...taken, _id: `wh_${"0".repeat(32)}` })).rejects.toMatchObject({ code: 11000 });
+  });
+
+  it("webhooki sprzed slotów (bez pola slot) też zajmują miejsce w limicie", async () => {
+    const webhooks = await collection<PartnerWebhook>(PARTNER_WEBHOOKS_COLLECTION);
+    for (const n of [1, 2]) {
+      await webhooks.insertOne({
+        _id: `wh_${String(n).repeat(32)}`,
+        partnerId: "partner-a",
+        url: `${HOOK_URL}/stary-${n}`,
+        secret: `whsec_${"0".repeat(64)}`,
+        active: true,
+        createdAt: new Date(),
+      });
+    }
+    const results = await Promise.all(Array.from({ length: 8 }, (_, i) => registerWebhook("partner-a", { url: `${HOOK_URL}/${i}` })));
+    expect(results.filter((r) => r.ok)).toHaveLength(3);
+    expect(await webhooks.countDocuments({ partnerId: "partner-a", active: true })).toBe(MAX_ACTIVE_WEBHOOKS);
   });
 
   it("bez klucza → 401 w formacie D35", async () => {

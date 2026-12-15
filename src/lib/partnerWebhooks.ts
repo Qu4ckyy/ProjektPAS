@@ -1,8 +1,8 @@
 // [E5] Webhooki partnerów: rejestracja, wyłączanie, podpis i blokada adresów — CONTRACT.md §0c D42–D43,
 // §3 „Partnerzy — szczegóły”, Z86–Z88, Z95. Właściciel: Eryk (karta B).
-import { createHmac, randomBytes } from "node:crypto";
+import { createHmac, randomBytes, randomInt } from "node:crypto";
 import { BlockList, isIP } from "node:net";
-import { getDb, PARTNER_WEBHOOKS_COLLECTION, WEBHOOK_DELIVERIES_COLLECTION } from "@/lib/db";
+import { getDb, isDuplicateKeyError, PARTNER_WEBHOOKS_COLLECTION, WEBHOOK_DELIVERIES_COLLECTION } from "@/lib/db";
 import type { PartnerWebhook, WebhookDelivery } from "@/lib/types";
 
 /** Partner ma najwyżej tyle aktywnych webhooków (D43, Z95). */
@@ -128,8 +128,15 @@ export function validateWebhookUrl(raw: unknown): { ok: true; url: URL } | { ok:
 
 // --- Rejestracja i wyłączanie (D43) ---
 
+/**
+ * Webhook w bazie. Aktywny zajmuje jeden z 5 slotów partnera (0–4); unikalny indeks { partnerId, slot } tylko
+ * dla aktywnych (db.ts, uniq_active_slot) nie wpuści szóstego nawet przy wyścigu (Z95). Wyłączenie
+ * (active: false) wyjmuje webhook z indeksu i zwalnia slot. Webhooki sprzed slotów (bez pola) też liczą się do limitu.
+ */
+type StoredWebhook = PartnerWebhook & { slot?: number };
+
 async function webhooksCollection() {
-  return (await getDb()).collection<PartnerWebhook>(PARTNER_WEBHOOKS_COLLECTION);
+  return (await getDb()).collection<StoredWebhook>(PARTNER_WEBHOOKS_COLLECTION);
 }
 
 export type RegisterWebhookResult =
@@ -138,10 +145,22 @@ export type RegisterWebhookResult =
 
 const LIMIT_MESSAGE = `Masz już ${MAX_ACTIVE_WEBHOOKS} aktywnych webhooków.`;
 
+/** Każda nieudana próba to slot zajęty przez równoległy POST — po 5 takich limit jest pełny. Zapas na DELETE w tle. */
+const SLOT_ATTEMPTS = 2 * MAX_ACTIVE_WEBHOOKS;
+
+/** Losowy wolny slot partnera albo null, gdy ma już 5 aktywnych. Losowy, żeby równoległe POST-y rzadziej się zderzały. */
+async function freeSlot(webhooks: Awaited<ReturnType<typeof webhooksCollection>>, partnerId: string): Promise<number | null> {
+  const active = await webhooks.find({ partnerId, active: true }, { projection: { slot: 1 } }).toArray();
+  const taken = new Set(active.map((w) => w.slot));
+  const withoutSlot = active.filter((w) => typeof w.slot !== "number").length;
+  const free: number[] = [];
+  for (let slot = 0; slot < MAX_ACTIVE_WEBHOOKS - withoutSlot; slot++) if (!taken.has(slot)) free.push(slot);
+  return free.length > 0 ? free[randomInt(free.length)] : null;
+}
+
 /**
- * POST /api/partner/v1/webhooks (D43). body — sparsowany JSON. Limit 5 aktywnych także przy wyścigu:
- * po wstawieniu nowy webhook sprawdza, czy mieści się w pierwszych pięciu aktywnych (createdAt, _id) —
- * jeśli nie, usuwa się sam i oddaje 409. Kolejność jest wspólna dla wszystkich, więc zostaje dokładnie 5.
+ * POST /api/partner/v1/webhooks (D43). body — sparsowany JSON. Limit 5 aktywnych także przy wyścigu: insert
+ * z wolnym slotem; E11000 = ten slot zajął w międzyczasie równoległy POST → liczymy wolne jeszcze raz.
  */
 export async function registerWebhook(partnerId: string, body: unknown): Promise<RegisterWebhookResult> {
   if (typeof body !== "object" || body === null || Array.isArray(body)) {
@@ -151,9 +170,6 @@ export async function registerWebhook(partnerId: string, body: unknown): Promise
   if (!url.ok) return { ok: false, status: 400, code: "VALIDATION_ERROR", message: url.message };
 
   const webhooks = await webhooksCollection();
-  if ((await webhooks.countDocuments({ partnerId, active: true })) >= MAX_ACTIVE_WEBHOOKS) {
-    return { ok: false, status: 409, code: "WEBHOOK_LIMIT", message: LIMIT_MESSAGE };
-  }
   const webhook: PartnerWebhook = {
     _id: `wh_${randomBytes(16).toString("hex")}`,
     partnerId,
@@ -162,18 +178,17 @@ export async function registerWebhook(partnerId: string, body: unknown): Promise
     active: true,
     createdAt: new Date(),
   };
-  await webhooks.insertOne(webhook);
-
-  const firstFive = await webhooks
-    .find({ partnerId, active: true }, { projection: { _id: 1 } })
-    .sort({ createdAt: 1, _id: 1 })
-    .limit(MAX_ACTIVE_WEBHOOKS)
-    .toArray();
-  if (!firstFive.some((w) => w._id === webhook._id)) {
-    await webhooks.deleteOne({ _id: webhook._id });
-    return { ok: false, status: 409, code: "WEBHOOK_LIMIT", message: LIMIT_MESSAGE };
+  for (let attempt = 0; attempt < SLOT_ATTEMPTS; attempt++) {
+    const slot = await freeSlot(webhooks, partnerId);
+    if (slot === null) break;
+    try {
+      await webhooks.insertOne({ ...webhook, slot });
+      return { ok: true, webhookId: webhook._id, secret: webhook.secret };
+    } catch (err) {
+      if (!isDuplicateKeyError(err)) throw err;
+    }
   }
-  return { ok: true, webhookId: webhook._id, secret: webhook.secret };
+  return { ok: false, status: 409, code: "WEBHOOK_LIMIT", message: LIMIT_MESSAGE };
 }
 
 /**
