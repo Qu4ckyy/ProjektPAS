@@ -51,11 +51,17 @@ export const MAX_DELIVERY_ATTEMPTS = RETRY_SCHEDULE_MS.length + 1;
 /** Zajęta dostawa (sending) — po tym czasie uznajemy ją za porzuconą (padła funkcja). */
 const DELIVERY_LOCK_MS = 30_000;
 
-/** Zegar (§3, Z95): najwyżej tyle rezerwacji i dostaw na przebieg, po tyle dostaw naraz, w tym czasie. */
+/** Zegar (§3, Z95): najwyżej tyle rezerwacji i dostaw na przebieg, po tyle dostaw naraz. */
 const SWEEP_LIMIT = 100;
 const DUE_LIMIT = 50;
 const DUE_CONCURRENCY = 5;
-const DUE_TIME_BUDGET_MS = 45_000;
+
+/**
+ * Zegar zaczyna nową pracę (rezerwację w sweep, próbę dostawy) najwyżej przez tyle od startu przebiegu.
+ * Próba trwa najwyżej DELIVERY_TIMEOUT_MS, więc odpowiedź wychodzi przed 30 s timeoutu cron-job.org;
+ * to, czego nie zaczęliśmy, bierze następny przebieg za minutę.
+ */
+export const CLOCK_BUDGET_MS = 15_000;
 
 const USER_AGENT = "Konduktor-Webhooks/1.0";
 
@@ -219,35 +225,38 @@ export async function notifyPartner(reservationId: string): Promise<void> {
 }
 
 /**
- * Zegar: rezerwacje partnerów bez należnego zdarzenia (paid bez events.purchased; nieopłacone po czasie albo
- * zamknięte bez events.expired), najwyżej 100 na przebieg. Zwraca liczbę nowych zdarzeń.
+ * Rezerwacje partnerów, którym należy się zdarzenie: paid albo nieopłacone i zamknięte / po czasie (D41) —
+ * i bez żadnej z flag partner.events.*. Rezerwacja dostaje najwyżej jedno zdarzenie (Z82), więc „brak obu
+ * flag” = „zdarzenie jeszcze nie wyszło”. Indeks partner_open_events (db.ts) ma obie flagi na początku:
+ * zapytanie czyta klucze tylko otwartych rezerwacji partnerów, a nie wszystkich, jakie kiedykolwiek były.
  */
-export async function sweepPartnerEvents(): Promise<number> {
+export function partnerSweepFilter(now: Date) {
+  return {
+    "partner.id": { $type: "string" as const },
+    "partner.events.purchased": { $exists: false },
+    "partner.events.expired": { $exists: false },
+    $or: [
+      { status: "paid" as const },
+      { active: false },
+      { "partner.channel": "api" as const, expiresAt: { $lte: now } },
+      { "partner.channel": "mcp" as const, expiresAt: { $lte: new Date(now.getTime() - MCP_EXPIRY_GRACE_MS) } },
+    ],
+  };
+}
+
+/**
+ * Zegar: brakujące zdarzenia rezerwacji partnerów (partnerSweepFilter), najwyżej 100 na przebieg i tylko
+ * do deadline. Zwraca liczbę nowych zdarzeń.
+ */
+export async function sweepPartnerEvents(deadline = Date.now() + CLOCK_BUDGET_MS): Promise<number> {
   const cols = await collections();
-  const now = new Date();
   const missing = await cols.reservations
-    .find(
-      {
-        "partner.id": { $type: "string" },
-        $or: [
-          { status: "paid", "partner.events.purchased": { $exists: false } },
-          {
-            status: { $ne: "paid" },
-            "partner.events.expired": { $exists: false },
-            $or: [
-              { active: false },
-              { "partner.channel": "api", expiresAt: { $lte: now } },
-              { "partner.channel": "mcp", expiresAt: { $lte: new Date(now.getTime() - MCP_EXPIRY_GRACE_MS) } },
-            ],
-          },
-        ],
-      },
-      { projection: { _id: 1 } },
-    )
+    .find(partnerSweepFilter(new Date()), { projection: { _id: 1 } })
     .limit(SWEEP_LIMIT)
     .toArray();
   let created = 0;
   for (const { _id } of missing) {
+    if (Date.now() >= deadline) break;
     try {
       if (await notify(cols, _id.toHexString())) created++;
     } catch (err) {
@@ -423,11 +432,10 @@ export async function deliverEvent(eventId: string): Promise<void> {
 
 /**
  * Zegar: zaległe dostawy (pending z nadszłym terminem, porzucone sending) — najwyżej 50, po 5 naraz, nowe
- * próby zaczynamy najwyżej przez 45 s (Z95). delivered / failed — wyniki prób w tym przebiegu.
+ * próby zaczynamy tylko do deadline (Z95). delivered / failed — wyniki prób w tym przebiegu.
  */
-export async function deliverDueWebhooks(): Promise<{ delivered: number; failed: number }> {
+export async function deliverDueWebhooks(deadline = Date.now() + CLOCK_BUDGET_MS): Promise<{ delivered: number; failed: number }> {
   const cols = await collections();
-  const startedAt = Date.now();
   const due = await cols.deliveries
     .find(dueFilter(new Date()), { projection: { _id: 1 } })
     .sort({ nextAttemptAt: 1 })
@@ -436,7 +444,7 @@ export async function deliverDueWebhooks(): Promise<{ delivered: number; failed:
   const counts = { delivered: 0, failed: 0 };
   let next = 0;
   const worker = async () => {
-    while (next < due.length && Date.now() - startedAt < DUE_TIME_BUDGET_MS) {
+    while (next < due.length && Date.now() < deadline) {
       const delivery = due[next++];
       try {
         const result = await attemptDelivery(cols, delivery._id);

@@ -110,6 +110,13 @@ export async function ensureIndexes(db: Db): Promise<void> {
       name: "partner_status_expires",
       partialFilterExpression: { "partner.id": { $type: "string" } },
     },
+    // [E5] Zegar zdarzeń partnerów (D41): rezerwacje partnerów jeszcze bez zdarzenia — klucze z obiema flagami
+    // pustymi to tylko otwarte rezerwacje (partnerSweepFilter w partnerEvents.ts).
+    {
+      key: { "partner.events.purchased": 1, "partner.events.expired": 1, expiresAt: 1 },
+      name: "partner_open_events",
+      partialFilterExpression: { "partner.id": { $type: "string" } },
+    },
   ]);
 
   // [E4] Lista oczekujących (§2).

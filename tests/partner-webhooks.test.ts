@@ -27,7 +27,9 @@ import { confirmPartnerReservation } from "@/lib/partner";
 import {
   deliverDueWebhooks,
   MAX_DELIVERY_ATTEMPTS,
+  CLOCK_BUDGET_MS,
   notifyPartner,
+  partnerSweepFilter,
   RETRY_SCHEDULE_MS,
   sweepPartnerEvents,
 } from "@/lib/partnerEvents";
@@ -857,6 +859,70 @@ describe("dostawa i ponowienia (D42)", () => {
 });
 
 // --- Zegar ---
+
+describe("B3: zegar w budżecie i na indeksie", () => {
+  it("sweep czyta z indeksu partner_open_events tylko otwarte rezerwacje partnerów, nie zamknięte ani cudze", async () => {
+    const reservations = await reservationsCollection();
+    const past = new Date(Date.now() - 3_600_000);
+    const base = { seatId: "1-1", customerName: "B3", email: "b3@example.com", code: null, amount: TEST_PRICE, createdAt: past, expiresAt: past };
+    const closed = Array.from({ length: 400 }, (_, i) => ({
+      ...base,
+      _id: new ObjectId(),
+      eventId: `b3-closed-${i}`,
+      status: i % 2 ? "paid" : "expired",
+      active: i % 2 === 1,
+      partner: { id: "partner-a", channel: "api", events: i % 2 ? { purchased: past } : { expired: past } },
+    }));
+    const website = Array.from({ length: 200 }, (_, i) => ({ ...base, _id: new ObjectId(), eventId: `b3-www-${i}`, status: "expired", active: false }));
+    const open = [
+      { ...base, _id: new ObjectId(), eventId: "b3-open-paid", status: "paid", active: true, partner: { id: "partner-a", channel: "api" } },
+      { ...base, _id: new ObjectId(), eventId: "b3-open-held", status: "held", active: true, partner: { id: "partner-a", channel: "api" } },
+      { ...base, _id: new ObjectId(), eventId: "b3-open-mcp", status: "held", active: true, expiresAt: new Date(), partner: { id: "partner-a", channel: "mcp" } },
+    ];
+    await reservations.insertMany([...closed, ...website, ...open] as unknown as Reservation[]);
+
+    const explain = await reservations.find(partnerSweepFilter(new Date())).limit(100).explain("executionStats");
+    const stats = explain.executionStats as { nReturned: number; totalKeysExamined: number; totalDocsExamined: number };
+    expect(stats.nReturned).toBe(2); // paid bez zdarzenia i held po expiresAt; mcp jeszcze w oknie 60 s
+    expect(JSON.stringify(explain.queryPlanner.winningPlan)).toContain("partner_open_events");
+    expect(stats.totalKeysExamined).toBeLessThanOrEqual(10);
+    expect(stats.totalDocsExamined).toBeLessThanOrEqual(5);
+  });
+
+  it("wolny partner: zegar zaczyna próby tylko przez CLOCK_BUDGET_MS i odpowiada; reszta zostaje na następny przebieg", async () => {
+    vi.stubEnv("CRON_SECRET", CRON_SECRET);
+    respond = () => new Response("down", { status: 503 });
+    await hook();
+    for (let i = 0; i < 12; i++) await confirm(await partnerReservation("api"));
+    const deliveries = await collection<WebhookDelivery>(WEBHOOK_DELIVERIES_COLLECTION);
+    expect(await deliveries.countDocuments({ status: "pending" })).toBe(12);
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const cronStart = Date.now() + 2 * 60_000; // wszystkie 12 już na termin
+    vi.setSystemTime(cronStart);
+    let attempts = 0;
+    respond = () => {
+      attempts++;
+      vi.setSystemTime(Date.now() + 4_000); // każda próba „trwa” 4 s
+      return new Response("down", { status: 503 });
+    };
+    const first = await apiCron(`Bearer ${CRON_SECRET}`);
+    expect(first.status).toBe(200);
+    expect(first.body).toMatchObject({ events: 0, delivered: 0, failed: attempts });
+    expect(attempts).toBeGreaterThan(0);
+    expect(attempts).toBeLessThan(12);
+    // Przy 5 równoległych próbach po 4 s: najwyżej ostatnia piątka zaczęta tuż przed końcem budżetu.
+    expect(attempts).toBeLessThanOrEqual(Math.ceil(CLOCK_BUDGET_MS / 4_000) + 5);
+    const left = await deliveries.countDocuments({ status: "pending", nextAttemptAt: { $lte: new Date(cronStart) } });
+    expect(left).toBe(12 - attempts);
+
+    // Następny przebieg bierze resztę.
+    attempts = 0;
+    const second = await apiCron(`Bearer ${CRON_SECRET}`);
+    expect(second.status).toBe(200);
+    expect(attempts).toBeGreaterThan(0);
+  });
+});
 
 describe("GET /api/cron/partner-events", () => {
   it("bez sekretu albo ze złym → 401", async () => {
