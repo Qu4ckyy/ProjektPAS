@@ -2,7 +2,12 @@
 // webhook_deliveries, §3 „Partnerzy — szczegóły”, Z82–Z89, Z94, Z95. fetch i dns.lookup zmockowane —
 // żaden test nie wychodzi do internetu. Stripe zmockowany, podpisy jego webhooka prawdziwe.
 import { createHmac } from "node:crypto";
+import type { LookupAddress } from "node:dns";
 import { lookup } from "node:dns/promises";
+import { EventEmitter } from "node:events";
+import { createServer, type ClientRequest, type IncomingHttpHeaders, type IncomingMessage, type RequestOptions } from "node:http";
+import { request as httpsRequest } from "node:https";
+import { isIP, type AddressInfo } from "node:net";
 import { ObjectId, type Collection } from "mongodb";
 import Stripe from "stripe";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
@@ -46,6 +51,10 @@ vi.mock("node:dns/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:dns/promises")>();
   return { ...actual, lookup: vi.fn() };
 });
+vi.mock("node:https", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:https")>();
+  return { ...actual, request: vi.fn() };
+});
 vi.mock("@/lib/stripe", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/stripe")>();
   return { ...actual, getStripe: vi.fn() };
@@ -59,7 +68,8 @@ const CRON_SECRET = "c".repeat(40);
 const realStripe = new Stripe("sk_test_unit_only_not_real");
 const refundsCreate = vi.fn();
 
-type Sent = { url: string; headers: Headers; body: string };
+/** address — adres, z którym „połączyła się” atrapa (z options.lookup albo IP z URL). */
+type Sent = { url: string; headers: Headers; body: string; address: string };
 
 let sent: Sent[] = [];
 let respond: (url: string) => Promise<Response> | Response;
@@ -70,11 +80,43 @@ let consoleError: MockInstance<typeof console.error>;
 let seatCounter = 0;
 let stripeEventSeq = 0;
 
-const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
-  const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-  sent.push({ url, headers: new Headers(init?.headers), body: String(init?.body) });
-  return respond(url);
-});
+/**
+ * Atrapa https.request zamiast sieci, zachowuje się jak Node: nazwę hosta rozwiązuje options.lookup (Node woła
+ * go z all: true i łączy się z adresem z wyniku), dopiero potem „wysyłka” i odpowiedź z respond().
+ * Błąd lookup albo odrzucone respond → 'error' na żądaniu, jak przy prawdziwym połączeniu.
+ */
+function fakeHttpsRequest(url: URL, options: RequestOptions, onResponse: (res: IncomingMessage) => void): ClientRequest {
+  const req = new EventEmitter() as ClientRequest;
+  req.end = ((body: string) => {
+    void (async () => {
+      try {
+        const host = url.hostname.replace(/^\[|\]$/g, "");
+        const address = isIP(host)
+          ? host
+          : await new Promise<string>((resolve, reject) =>
+              options.lookup!(host, { all: true }, (err, found) => (err ? reject(err) : resolve((found as LookupAddress[])[0].address))),
+            );
+        sent.push({ url: url.href, headers: new Headers(options.headers as Record<string, string>), body: String(body), address });
+        const response = await respond(url.href);
+        const res = Object.assign(new EventEmitter(), { statusCode: response.status, destroy: () => res }) as unknown as IncomingMessage;
+        onResponse(res);
+      } catch (err) {
+        req.emit("error", err);
+      }
+    })();
+    return req;
+  }) as ClientRequest["end"];
+  return req;
+}
+
+/** Tak Node zgłasza przerwanie przez AbortSignal.timeout. */
+function abortError(): Error {
+  return Object.assign(new Error("The operation was aborted"), { name: "AbortError", code: "ABORT_ERR" });
+}
+
+function connectionRefused(): Error {
+  return Object.assign(new Error("connect ECONNREFUSED 93.184.216.34:443"), { code: "ECONNREFUSED" });
+}
 
 // --- pomocnicze ---
 
@@ -159,8 +201,9 @@ beforeEach(async () => {
   sent = [];
   respond = () => new Response("ok", { status: 200 });
   dnsAnswers = {};
-  fetchMock.mockClear();
-  vi.stubGlobal("fetch", fetchMock);
+  vi.mocked(httpsRequest).mockReset().mockImplementation(fakeHttpsRequest as unknown as typeof httpsRequest);
+  // Wysyłka idzie przez node:https; fetch nikt tu nie woła — gdyby zawołał, test ma to pokazać, a nie wyjść do sieci.
+  vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("fetch w testach webhooków jest wyłączony")));
   vi.mocked(lookup).mockReset().mockImplementation((async (host: string) =>
     (dnsAnswers[host] ?? ["93.184.216.34"]).map((address) => ({ address, family: address.includes(":") ? 6 : 4 }))) as unknown as typeof lookup);
   vi.stubEnv("STRIPE_WEBHOOK_SECRET", STRIPE_WEBHOOK_SECRET);
@@ -621,8 +664,8 @@ describe("dostawa i ponowienia (D42)", () => {
     ["500", () => new Response("err", { status: 500 }), { lastStatus: 500, lastError: "http_500" }, true],
     ["404", () => new Response("nope", { status: 404 }), { lastStatus: 404, lastError: "http_404" }, true],
     ["302 (bez podążania)", () => new Response(null, { status: 302, headers: { Location: "http://169.254.169.254/" } }), { lastStatus: 302, lastError: "redirect" }, true],
-    ["timeout", () => Promise.reject(new DOMException("The operation was aborted due to timeout", "TimeoutError")), { lastError: "timeout" }, true],
-    ["błąd sieci", () => Promise.reject(new TypeError("fetch failed")), { lastError: "network_error" }, true],
+    ["timeout", () => Promise.reject(abortError()), { lastError: "timeout" }, true],
+    ["błąd sieci", () => Promise.reject(connectionRefused()), { lastError: "network_error" }, true],
   ])("%s → pending, następna próba za 1 min", async (_name, response, expected, called) => {
     respond = response;
     await hook();
@@ -646,6 +689,107 @@ describe("dostawa i ponowienia (D42)", () => {
     expect(sent).toHaveLength(0);
     expect((await deliveriesOf((await eventsOf(id))[0]._id))[0]).toMatchObject({ status: "pending", lastError: "blocked_address" });
     expect(vi.mocked(lookup)).toHaveBeenCalledWith("hooks.partner-a.example", expect.objectContaining({ all: true }));
+  });
+
+  it("B2: DNS zmienia odpowiedź (rebinding) → jedno zapytanie na próbę i połączenie z adresem, który sprawdziliśmy", async () => {
+    await hook();
+    const answers = ["93.184.216.34", "169.254.169.254"];
+    vi.mocked(lookup).mockImplementation((async () => {
+      const address = answers.shift() ?? "169.254.169.254";
+      return [{ address, family: 4 }];
+    }) as unknown as typeof lookup);
+    const id = await partnerReservation("api");
+    await confirm(id);
+    expect(vi.mocked(lookup)).toHaveBeenCalledTimes(1);
+    expect(sent.map((s) => s.address)).toEqual(["93.184.216.34"]);
+  });
+
+  it("B2 na prawdziwym node:https: DNS wskazuje sieć prywatną → Node pyta nasz lookup i nie łączy się; błąd DNS → dns_error", async () => {
+    const actualHttps = await vi.importActual<typeof import("node:https")>("node:https");
+    vi.mocked(httpsRequest).mockImplementation(actualHttps.request);
+    await hook();
+    // Prawdziwy stos Node: gdyby rozwiązywał nazwę sam, wymyślona domena dałaby ENOTFOUND (network_error).
+    dnsAnswers["hooks.partner-a.example"] = ["169.254.169.254"];
+    const blocked = await partnerReservation("api");
+    await confirm(blocked);
+    expect((await deliveriesOf((await eventsOf(blocked))[0]._id))[0]).toMatchObject({ status: "pending", lastError: "blocked_address" });
+    expect(vi.mocked(lookup)).toHaveBeenCalledWith("hooks.partner-a.example", expect.objectContaining({ all: true }));
+
+    vi.mocked(lookup).mockRejectedValue(Object.assign(new Error("getaddrinfo ENOTFOUND"), { code: "ENOTFOUND" }));
+    const unknown = await partnerReservation("api");
+    await confirm(unknown);
+    expect((await deliveriesOf((await eventsOf(unknown))[0]._id))[0]).toMatchObject({ status: "pending", lastError: "dns_error" });
+  });
+
+  it("prawdziwy node:http do lokalnego serwera (PARTNER_WEBHOOK_ALLOW_LOCAL): połączenie przez nasz lookup, body bajt w bajt, 302 bez podążania", async () => {
+    vi.stubEnv("PARTNER_WEBHOOK_ALLOW_LOCAL", "1");
+    dnsAnswers.localhost = ["127.0.0.1"];
+    const received: { method?: string; path?: string; headers: IncomingHttpHeaders; body: string }[] = [];
+    let status = 200;
+    const server = createServer((req, res) => {
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (chunk: string) => (body += chunk));
+      req.on("end", () => {
+        received.push({ method: req.method, path: req.url, headers: req.headers, body });
+        res.writeHead(status, status === 302 ? { Location: `${req.url}/dalej` } : {});
+        res.end("treść odpowiedzi, której nie czytamy");
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const { port } = server.address() as AddressInfo;
+      const { secret } = await hook(`http://localhost:${port}/konduktor`);
+      const id = await partnerReservation("api");
+      await confirm(id);
+
+      const [event] = await eventsOf(id);
+      expect(received).toHaveLength(1);
+      const [first] = received;
+      expect(first).toMatchObject({ method: "POST", path: "/konduktor", body: event.body });
+      expect(first.headers).toMatchObject({
+        "content-type": "application/json",
+        "content-length": String(Buffer.byteLength(event.body)),
+        "x-event-id": event._id,
+        "x-event-type": "ticket.purchased",
+        "user-agent": "Konduktor-Webhooks/1.0",
+      });
+      expect(first.headers["x-signature"]).toBe(signPayload(secret, String(first.headers["x-timestamp"]), first.body));
+      expect(vi.mocked(lookup)).toHaveBeenCalledWith("localhost", expect.objectContaining({ all: true }));
+      expect((await deliveriesOf(event._id))[0]).toMatchObject({ status: "delivered", lastStatus: 200 });
+
+      status = 302;
+      const redirected = await partnerReservation("api");
+      await confirm(redirected);
+      expect(received).toHaveLength(2); // za Location nie poszliśmy
+      expect((await deliveriesOf((await eventsOf(redirected))[0]._id))[0]).toMatchObject({
+        status: "pending",
+        lastStatus: 302,
+        lastError: "redirect",
+      });
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it("prawdziwy node:http: partner przyjmuje połączenie i milczy → po 5 s timeout, pending", { timeout: 20_000 }, async () => {
+    vi.stubEnv("PARTNER_WEBHOOK_ALLOW_LOCAL", "1");
+    dnsAnswers.localhost = ["127.0.0.1"];
+    const server = createServer(() => {}); // nigdy nie odpowiada
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const { port } = server.address() as AddressInfo;
+      await hook(`http://localhost:${port}/konduktor`);
+      const id = await partnerReservation("api");
+      const started = Date.now();
+      await confirm(id);
+      expect(Date.now() - started).toBeGreaterThanOrEqual(4_900);
+      expect(Date.now() - started).toBeLessThan(9_000);
+      expect((await deliveriesOf((await eventsOf(id))[0]._id))[0]).toMatchObject({ status: "pending", lastError: "timeout" });
+    } finally {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
   });
 
   it("harmonogram 1 min → 12 h, po 8 próbach failed; X-Timestamp nowy przy każdej próbie, body te same", async () => {
@@ -695,7 +839,7 @@ describe("dostawa i ponowienia (D42)", () => {
   });
 
   it("Z85: partner leży — rezerwacja i potwierdzenie działają, błąd tylko w dostawie", async () => {
-    respond = () => Promise.reject(new TypeError("fetch failed"));
+    respond = () => Promise.reject(connectionRefused());
     await hook();
     const id = await partnerReservation("api");
     expect(await confirm(id)).toMatchObject({ ok: true });
