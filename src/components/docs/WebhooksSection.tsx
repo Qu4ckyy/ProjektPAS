@@ -82,10 +82,11 @@ def verify_konduktor_signature(raw_body: bytes, headers, secret: str) -> bool:
     """raw_body — dokładnie te bajty, które przyszły (np. request.get_data() we Flasku)."""
     timestamp = headers.get("X-Timestamp", "")
     signature = headers.get("X-Signature", "")
-    if not timestamp.isdigit() or abs(time.time() - int(timestamp)) > 300:
+    if not (timestamp.isascii() and timestamp.isdigit()) or abs(time.time() - int(timestamp)) > 300:
         return False
     expected = hmac.new(secret.encode(), timestamp.encode() + b"." + raw_body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, signature)  # porównanie stałoczasowe`;
+    # Porównanie stałoczasowe na bajtach — tekst spoza ASCII w nagłówku nie rzuci TypeError.
+    return hmac.compare_digest(expected.encode(), signature.encode())`;
 
 const HEADERS: [string, string][] = [
   ["Content-Type", "application/json"],
@@ -192,7 +193,8 @@ export function WebhooksSection({ baseUrl }: { baseUrl: string }) {
         </li>
         <li>
           publiczna domena albo publiczny adres IP — nie <code>localhost</code>, <code>.local</code>, <code>.internal</code>{" "}
-          ani sieci prywatne. Przed każdą wysyłką sprawdzamy w DNS wszystkie adresy hosta; adres prywatny = próba nieudana;
+          ani sieci prywatne. Przy każdej próbie sprawdzamy w DNS wszystkie adresy hosta i łączymy się tylko z nimi; adres prywatny = próba
+          nieudana;
         </li>
         <li>
           za przekierowaniem (<code>3xx</code>) nie idziemy — podaj adres końcowy.
@@ -211,7 +213,8 @@ export function WebhooksSection({ baseUrl }: { baseUrl: string }) {
         code={`{ "webhookId": "wh_58efc0a8ca94530646551fb9e05801ca", "active": false }`}
       />
       <p>
-        Od tej chwili nic już na ten adres nie wysyłamy — także ponowień, które czekały. Nieznany albo cudzy webhook →{" "}
+        Od tej chwili nie zaczynamy na ten adres żadnej nowej próby — także ponowień, które czekały. Próba, która
+        właśnie trwa (najwyżej 5 s), może jeszcze dojść. Nieznany albo cudzy webhook →{" "}
         <code>404 WEBHOOK_NOT_FOUND</code>.
       </p>
 
@@ -256,7 +259,8 @@ export function WebhooksSection({ baseUrl }: { baseUrl: string }) {
       <Subheading>Odpowiedź, ponowienia i powtórki</Subheading>
       <ul className="list-disc space-y-1 pl-5">
         <li>
-          <strong>Odpowiedz 2xx w ciągu 5 sekund.</strong> Ciężką pracę (zapis, maile, wydruk) rób już po odpowiedzi.
+          <strong>Odpowiedz 2xx w ciągu 5 sekund</strong> (licząc razem z połączeniem). Ciężką pracę (zapis, maile,
+          wydruk) rób już po odpowiedzi.
         </li>
         <li>
           Wszystko inne — <code>3xx</code>, <code>4xx</code>, <code>5xx</code>, brak odpowiedzi w 5 s, błąd sieci albo

@@ -11,7 +11,9 @@
 //   3. dostawy bez wysyłki (pending) albo porzucone w trakcie (sending z wygasłym lockUntil) → deliverDueWebhooks.
 import { randomBytes } from "node:crypto";
 import { lookup } from "node:dns/promises";
-import { isIP } from "node:net";
+import { request as httpRequest, type RequestOptions } from "node:http";
+import { request as httpsRequest } from "node:https";
+import { isIP, type LookupFunction } from "node:net";
 import { MongoBulkWriteError, ObjectId, type Collection } from "mongodb";
 import { runAfterResponse } from "@/lib/after";
 import {
@@ -34,11 +36,8 @@ import type {
 } from "@/lib/types";
 import { isReservationId } from "@/lib/validation";
 
-/** Odpowiedź partnera w tym czasie, inaczej próba nieudana (D42). */
+/** Cała próba — DNS, połączenie, TLS i odpowiedź partnera — w tym czasie, inaczej próba nieudana (D42). */
 const DELIVERY_TIMEOUT_MS = 5_000;
-
-/** DNS przed wysyłką też ma limit — wisząca nazwa nie może zatrzymać zegara. */
-const DNS_TIMEOUT_MS = 3_000;
 
 /** Rezerwacja z MCP wygasa dla partnera 60 s po expiresAt: okno D8 plus zapas na spóźniony webhook Stripe (D41). */
 const MCP_EXPIRY_GRACE_MS = 60_000;
@@ -52,11 +51,17 @@ export const MAX_DELIVERY_ATTEMPTS = RETRY_SCHEDULE_MS.length + 1;
 /** Zajęta dostawa (sending) — po tym czasie uznajemy ją za porzuconą (padła funkcja). */
 const DELIVERY_LOCK_MS = 30_000;
 
-/** Zegar (§3, Z95): najwyżej tyle rezerwacji i dostaw na przebieg, po tyle dostaw naraz, w tym czasie. */
+/** Zegar (§3, Z95): najwyżej tyle rezerwacji i dostaw na przebieg, po tyle dostaw naraz. */
 const SWEEP_LIMIT = 100;
 const DUE_LIMIT = 50;
 const DUE_CONCURRENCY = 5;
-const DUE_TIME_BUDGET_MS = 45_000;
+
+/**
+ * Zegar zaczyna nową pracę (rezerwację w sweep, próbę dostawy) najwyżej przez tyle od startu przebiegu.
+ * Próba trwa najwyżej DELIVERY_TIMEOUT_MS, więc odpowiedź wychodzi przed 30 s timeoutu cron-job.org;
+ * to, czego nie zaczęliśmy, bierze następny przebieg za minutę.
+ */
+export const CLOCK_BUDGET_MS = 15_000;
 
 const USER_AGENT = "Konduktor-Webhooks/1.0";
 
@@ -220,35 +225,38 @@ export async function notifyPartner(reservationId: string): Promise<void> {
 }
 
 /**
- * Zegar: rezerwacje partnerów bez należnego zdarzenia (paid bez events.purchased; nieopłacone po czasie albo
- * zamknięte bez events.expired), najwyżej 100 na przebieg. Zwraca liczbę nowych zdarzeń.
+ * Rezerwacje partnerów, którym należy się zdarzenie: paid albo nieopłacone i zamknięte / po czasie (D41) —
+ * i bez żadnej z flag partner.events.*. Rezerwacja dostaje najwyżej jedno zdarzenie (Z82), więc „brak obu
+ * flag” = „zdarzenie jeszcze nie wyszło”. Indeks partner_open_events (db.ts) ma obie flagi na początku:
+ * zapytanie czyta klucze tylko otwartych rezerwacji partnerów, a nie wszystkich, jakie kiedykolwiek były.
  */
-export async function sweepPartnerEvents(): Promise<number> {
+export function partnerSweepFilter(now: Date) {
+  return {
+    "partner.id": { $type: "string" as const },
+    "partner.events.purchased": { $exists: false },
+    "partner.events.expired": { $exists: false },
+    $or: [
+      { status: "paid" as const },
+      { active: false },
+      { "partner.channel": "api" as const, expiresAt: { $lte: now } },
+      { "partner.channel": "mcp" as const, expiresAt: { $lte: new Date(now.getTime() - MCP_EXPIRY_GRACE_MS) } },
+    ],
+  };
+}
+
+/**
+ * Zegar: brakujące zdarzenia rezerwacji partnerów (partnerSweepFilter), najwyżej 100 na przebieg i tylko
+ * do deadline. Zwraca liczbę nowych zdarzeń.
+ */
+export async function sweepPartnerEvents(deadline = Date.now() + CLOCK_BUDGET_MS): Promise<number> {
   const cols = await collections();
-  const now = new Date();
   const missing = await cols.reservations
-    .find(
-      {
-        "partner.id": { $type: "string" },
-        $or: [
-          { status: "paid", "partner.events.purchased": { $exists: false } },
-          {
-            status: { $ne: "paid" },
-            "partner.events.expired": { $exists: false },
-            $or: [
-              { active: false },
-              { "partner.channel": "api", expiresAt: { $lte: now } },
-              { "partner.channel": "mcp", expiresAt: { $lte: new Date(now.getTime() - MCP_EXPIRY_GRACE_MS) } },
-            ],
-          },
-        ],
-      },
-      { projection: { _id: 1 } },
-    )
+    .find(partnerSweepFilter(new Date()), { projection: { _id: 1 } })
     .limit(SWEEP_LIMIT)
     .toArray();
   let created = 0;
   for (const { _id } of missing) {
+    if (Date.now() >= deadline) break;
     try {
       if (await notify(cols, _id.toHexString())) created++;
     } catch (err) {
@@ -262,32 +270,62 @@ export async function sweepPartnerEvents(): Promise<number> {
 
 type SendResult = { ok: true; status: number } | { ok: false; status?: number; error: string };
 
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-  return Promise.race([promise, new Promise<T>((_, reject) => setTimeout(() => reject(new Error("timeout")), ms))]);
+/** Próba nieudana przed odpowiedzią partnera; code trafia do lastError. */
+class DeliveryError extends Error {
+  constructor(readonly code: "blocked_address" | "dns_error" | "timeout") {
+    super(code);
+  }
 }
 
 /**
- * Z86: każdy adres hosta z DNS musi być publiczny — przed każdą wysyłką, bo DNS mógł się zmienić od
- * rejestracji (rebinding). Lokalny localhost przepuszczamy tylko przy PARTNER_WEBHOOK_ALLOW_LOCAL.
+ * Z86 (DNS rebinding): lookup dla połączenia. Node woła go zamiast własnego rozwiązywania nazwy i łączy się
+ * tylko z adresami, które tu zwrócimy — sprawdzamy więc dokładnie te adresy, z którymi będzie połączenie,
+ * bez drugiego zapytania DNS (domena z TTL 0 nie podmieni adresu na 169.254.169.254 między sprawdzeniem
+ * a połączeniem). Każdy adres hosta musi być publiczny; jeden prywatny blokuje całą próbę.
+ * localhost przepuszczamy tylko przy PARTNER_WEBHOOK_ALLOW_LOCAL (allowLocal).
  */
-async function checkDestination(url: URL): Promise<string | null> {
-  const host = bareHost(url);
-  if (isAllowedLocalHost(host)) return null;
-  if (url.protocol !== "https:") return "blocked_address";
-  let addresses: string[];
-  if (isIP(host)) {
-    addresses = [host];
-  } else {
-    try {
-      addresses = (await withTimeout(lookup(host, { all: true, verbatim: true }), DNS_TIMEOUT_MS)).map((a) => a.address);
-    } catch {
-      return "dns_error";
-    }
-  }
-  return addresses.length > 0 && addresses.every(isPublicAddress) ? null : "blocked_address";
+function pinnedLookup(allowLocal: boolean): LookupFunction {
+  return (hostname, options, callback) => {
+    lookup(hostname, { all: true, verbatim: true }).then(
+      (found) => {
+        if (!allowLocal && !found.every((a) => isPublicAddress(a.address))) {
+          return callback(new DeliveryError("blocked_address"), "");
+        }
+        const family = options.family === 4 || options.family === 6 ? options.family : 0;
+        const addresses = family === 0 ? found : found.filter((a) => a.family === family);
+        if (addresses.length === 0) return callback(new DeliveryError("dns_error"), "");
+        if (options.all) return callback(null, addresses);
+        callback(null, addresses[0].address, addresses[0].family);
+      },
+      () => callback(new DeliveryError("dns_error"), ""),
+    );
+  };
 }
 
-/** Jedna wysyłka: POST z gotowym body, nagłówki i podpis liczone przy tej próbie (D42). Treści odpowiedzi nie czytamy. */
+/**
+ * POST na adres partnera. node:https zamiast fetch, bo tylko tu można podać własny lookup (bez nowej
+ * zależności). Za przekierowaniem nie idzie (Z86), treści odpowiedzi nie czyta (Z89) — oddaje sam status.
+ */
+function post(url: URL, allowLocal: boolean, headers: Record<string, string>, body: string): Promise<number> {
+  const signal = AbortSignal.timeout(DELIVERY_TIMEOUT_MS);
+  const options: RequestOptions = {
+    method: "POST",
+    headers: { ...headers, "Content-Length": String(Buffer.byteLength(body)) },
+    lookup: pinnedLookup(allowLocal),
+    agent: false, // nowe połączenie na każdą próbę — nic z puli połączeń sprzed sprawdzenia
+    signal,
+  };
+  return new Promise((resolve, reject) => {
+    const req = (url.protocol === "https:" ? httpsRequest : httpRequest)(url, options, (res) => {
+      resolve(res.statusCode ?? 0);
+      res.destroy();
+    });
+    req.on("error", (err) => reject(signal.aborted || err.name === "AbortError" ? new DeliveryError("timeout") : err));
+    req.end(body);
+  });
+}
+
+/** Jedna wysyłka: POST z gotowym body, nagłówki i podpis liczone przy tej próbie (D42). */
 async function send(webhook: PartnerWebhook, event: PartnerEvent): Promise<SendResult> {
   let url: URL;
   try {
@@ -295,18 +333,18 @@ async function send(webhook: PartnerWebhook, event: PartnerEvent): Promise<SendR
   } catch {
     return { ok: false, error: "invalid_url" };
   }
-  const blocked = await checkDestination(url);
-  if (blocked) return { ok: false, error: blocked };
+  const host = bareHost(url);
+  const allowLocal = isAllowedLocalHost(host);
+  if (!allowLocal && url.protocol !== "https:") return { ok: false, error: "blocked_address" };
+  // Adres IP w URL: Node łączy się z nim bez lookup, więc sprawdzamy go tutaj.
+  if (!allowLocal && isIP(host) && !isPublicAddress(host)) return { ok: false, error: "blocked_address" };
 
   const timestamp = Math.floor(Date.now() / 1000);
   try {
-    const res = await fetch(url, {
-      method: "POST",
-      body: event.body,
-      redirect: "manual", // za przekierowaniem nie idziemy (Z86)
-      signal: AbortSignal.timeout(DELIVERY_TIMEOUT_MS),
-      cache: "no-store",
-      headers: {
+    const status = await post(
+      url,
+      allowLocal,
+      {
         "Content-Type": "application/json",
         "X-Timestamp": String(timestamp),
         "X-Signature": signPayload(webhook.secret, timestamp, event.body),
@@ -314,13 +352,12 @@ async function send(webhook: PartnerWebhook, event: PartnerEvent): Promise<SendR
         "X-Event-Type": event.type,
         "User-Agent": USER_AGENT,
       },
-    });
-    await res.body?.cancel().catch(() => {});
-    if (res.status >= 200 && res.status < 300) return { ok: true, status: res.status };
-    return { ok: false, status: res.status, error: res.status >= 300 && res.status < 400 ? "redirect" : `http_${res.status}` };
+      event.body,
+    );
+    if (status >= 200 && status < 300) return { ok: true, status };
+    return { ok: false, status, error: status >= 300 && status < 400 ? "redirect" : `http_${status}` };
   } catch (err) {
-    const name = err instanceof Error ? err.name : "";
-    return { ok: false, error: name === "TimeoutError" || name === "AbortError" ? "timeout" : "network_error" };
+    return { ok: false, error: err instanceof DeliveryError ? err.code : "network_error" };
   }
 }
 
@@ -395,11 +432,10 @@ export async function deliverEvent(eventId: string): Promise<void> {
 
 /**
  * Zegar: zaległe dostawy (pending z nadszłym terminem, porzucone sending) — najwyżej 50, po 5 naraz, nowe
- * próby zaczynamy najwyżej przez 45 s (Z95). delivered / failed — wyniki prób w tym przebiegu.
+ * próby zaczynamy tylko do deadline (Z95). delivered / failed — wyniki prób w tym przebiegu.
  */
-export async function deliverDueWebhooks(): Promise<{ delivered: number; failed: number }> {
+export async function deliverDueWebhooks(deadline = Date.now() + CLOCK_BUDGET_MS): Promise<{ delivered: number; failed: number }> {
   const cols = await collections();
-  const startedAt = Date.now();
   const due = await cols.deliveries
     .find(dueFilter(new Date()), { projection: { _id: 1 } })
     .sort({ nextAttemptAt: 1 })
@@ -408,7 +444,7 @@ export async function deliverDueWebhooks(): Promise<{ delivered: number; failed:
   const counts = { delivered: 0, failed: 0 };
   let next = 0;
   const worker = async () => {
-    while (next < due.length && Date.now() - startedAt < DUE_TIME_BUDGET_MS) {
+    while (next < due.length && Date.now() < deadline) {
       const delivery = due[next++];
       try {
         const result = await attemptDelivery(cols, delivery._id);
