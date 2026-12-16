@@ -4,6 +4,13 @@ import { createHash } from "node:crypto";
 import { Collection, ObjectId } from "mongodb";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GET as unknownPath } from "@/app/api/partner/v1/[...path]/route";
+import * as eventsModule from "@/app/api/partner/v1/events/route";
+import * as eventModule from "@/app/api/partner/v1/events/[id]/route";
+import * as confirmModule from "@/app/api/partner/v1/reservations/[id]/confirm/route";
+import * as reservationModule from "@/app/api/partner/v1/reservations/[id]/route";
+import * as reservationsModule from "@/app/api/partner/v1/reservations/route";
+import * as webhookModule from "@/app/api/partner/v1/webhooks/[id]/route";
+import * as webhooksModule from "@/app/api/partner/v1/webhooks/route";
 import { GET as eventsRoute } from "@/app/api/partner/v1/events/route";
 import { GET as eventRoute } from "@/app/api/partner/v1/events/[id]/route";
 import { POST as confirmRoute } from "@/app/api/partner/v1/reservations/[id]/confirm/route";
@@ -243,6 +250,37 @@ describe("format błędów D35", () => {
 
 // --- Kursy ---
 
+describe("nieobsługiwana metoda → 405 METHOD_NOT_ALLOWED w formacie D35", () => {
+  type RouteModule = Record<string, unknown>;
+  const ALL = ["GET", "POST", "PUT", "PATCH", "DELETE"] as const;
+  const ROUTES: [string, RouteModule, string[], Record<string, string>][] = [
+    ["/api/partner/v1/events", eventsModule, ["GET"], {}],
+    ["/api/partner/v1/events/:id", eventModule, ["GET"], { id: "test-future" }],
+    ["/api/partner/v1/reservations", reservationsModule, ["POST"], {}],
+    ["/api/partner/v1/reservations/:id", reservationModule, ["GET"], { id: "0".repeat(24) }],
+    ["/api/partner/v1/reservations/:id/confirm", confirmModule, ["POST"], { id: "0".repeat(24) }],
+    ["/api/partner/v1/webhooks", webhooksModule, ["POST"], {}],
+    ["/api/partner/v1/webhooks/:id", webhookModule, ["DELETE"], { id: `wh_${"0".repeat(32)}` }],
+  ];
+  type Handler = Parameters<typeof partnerCall>[0];
+
+  it.each(ROUTES)("%s: każda inna metoda → 405 z Allow, po uwierzytelnieniu i limicie", async (path, mod, allowed, params) => {
+    const others = ALL.filter((method) => !allowed.includes(method));
+    // Każdy route eksportuje wszystkie metody — Next nie odpowie już pustym 405.
+    for (const method of ALL) expect(typeof mod[method]).toBe("function");
+    for (const method of others) {
+      const res = await partnerCall(mod[method] as Handler, { key: keyA, method, path, params });
+      expectPartnerError(res, 405, "METHOD_NOT_ALLOWED");
+      expect(res.headers.get("allow")).toBe(allowed.join(", "));
+      expect(errorOf(res).message).toBe(`Ten endpoint obsługuje tylko: ${allowed.join(", ")}.`);
+      expect(res.headers.get("x-ratelimit-limit")).toBe("60");
+      // Bez klucza → najpierw 401, jak na każdym endpoincie partnera.
+      const anonymous = await partnerCall(mod[method] as Handler, { key: null, method, path, params });
+      expectPartnerError(anonymous, 401, "UNAUTHORIZED");
+    }
+  });
+});
+
 describe("GET /events i /events/:id — te same dane co publiczne API", () => {
   it("lista kursów i szczegóły z soldOut", async () => {
     const list = await listEvents(keyA);
@@ -398,6 +436,32 @@ describe("Idempotency-Key", () => {
     const replayed = await reserve(keyA, body, withKey("zam-5"));
     expectPartnerError(replayed, 409, "SEAT_TAKEN");
     expect(replayed.headers.get("idempotent-replayed")).toBe("true");
+  });
+
+  it("409 PARTNER_HOLD_LIMIT nie jest zapisany — po potwierdzeniu ten sam klucz rezerwuje (jak radzi /docs)", async () => {
+    const ids: string[] = [];
+    for (let i = 1; i <= PARTNER_MAX_HELD; i++) {
+      const result = await reservePartnerSeat(partnerA, seat(i <= 20 ? `1-${i}` : `2-${i - 20}`), "api");
+      if (!result.ok) throw new Error(result.code);
+      ids.push(result.reservationId);
+    }
+    const body = seat("2-20");
+    const limited = await reserve(keyA, body, withKey("zam-limit"));
+    expectPartnerError(limited, 409, "PARTNER_HOLD_LIMIT");
+    expect(await (await getDb()).collection(PARTNER_IDEMPOTENCY_COLLECTION).countDocuments({})).toBe(0);
+    // Limit wciąż pełny → ponowienie wykonuje się od nowa (nie replay) i znowu odmawia.
+    const stillLimited = await reserve(keyA, body, withKey("zam-limit"));
+    expectPartnerError(stillLimited, 409, "PARTNER_HOLD_LIMIT");
+    expect(stillLimited.headers.get("idempotent-replayed")).toBeNull();
+
+    expect((await confirm(keyA, ids[0])).status).toBe(200);
+    const retried = await reserve(keyA, body, withKey("zam-limit"));
+    expect(retried.status).toBe(201);
+    expect(retried.headers.get("idempotent-replayed")).toBeNull();
+    // Od teraz klucz pamięta sukces.
+    const replayed = await reserve(keyA, body, withKey("zam-limit"));
+    expect(replayed.headers.get("idempotent-replayed")).toBe("true");
+    expect(idOf(replayed)).toBe(idOf(retried));
   });
 
   it("400 walidacji nie jest zapisany — ten sam klucz z poprawnym body działa", async () => {

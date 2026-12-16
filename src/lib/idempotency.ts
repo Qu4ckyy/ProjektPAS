@@ -27,6 +27,24 @@ export function isStoredStatus(status: number): boolean {
   return (status >= 200 && status < 300) || status === 404 || status === 409 || status === 410;
 }
 
+/**
+ * Odmowy chwilowe — zależą od innych rezerwacji partnera, a nie od treści tego żądania, i mają minąć.
+ * PARTNER_HOLD_LIMIT (D45): /docs radzi „potwierdź albo poczekaj i ponów”. Zapisany pod kluczem dawałby
+ * ten sam 409 przez 24 h, choć limit już się zwolnił — więc jak 429 nie trafia do zapisanych odpowiedzi.
+ */
+const TRANSIENT_CODES: ReadonlySet<string> = new Set(["PARTNER_HOLD_LIMIT"]);
+
+function errorCodeOf(body: unknown): string | null {
+  const error = (body as { error?: { code?: unknown } } | null)?.error;
+  return typeof error?.code === "string" ? error.code : null;
+}
+
+/** Czy wynik zapisać pod Idempotency-Key: status z D39 i nie odmowa chwilowa. */
+export function isStoredResult(result: IdempotentResult): boolean {
+  const code = errorCodeOf(result.body);
+  return isStoredStatus(result.status) && !(code !== null && TRANSIENT_CODES.has(code));
+}
+
 /** Ta sama struktura z kluczami w stałej kolejności — rekurencyjnie (obiekty w tablicach też). */
 function canonical(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonical);
@@ -89,7 +107,7 @@ async function execute(
     await collection.deleteOne({ _id, status: "pending" }).catch(() => {});
     throw err;
   }
-  if (isStoredStatus(result.status)) {
+  if (isStoredResult(result)) {
     await collection.updateOne(
       { _id, status: "pending" },
       { $set: { status: "done", response: { status: result.status, body: result.body } } },
@@ -107,6 +125,7 @@ async function execute(
  *   inny requestHash → 400 IDEMPOTENCY_KEY_REUSED; done → ta sama odpowiedź + Idempotent-Replayed: true;
  *   pending z ważnym lockUntil → 409 IDEMPOTENCY_IN_PROGRESS z Retry-After: 1;
  *   pending po lockUntil (funkcja padła) → atomowe przejęcie i wykonanie od nowa (D6 odda tę samą rezerwację).
+ * Odmowa chwilowa (PARTNER_HOLD_LIMIT) nie jest zapisywana — ponowienie z tym samym kluczem wykona się od nowa.
  * Klucz należy do partnera: _id = "<partnerId>:<sha256(klucz)>" — ten sam klucz u dwóch partnerów to dwa wpisy.
  */
 export async function withIdempotency(
